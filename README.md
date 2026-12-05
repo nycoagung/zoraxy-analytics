@@ -5,6 +5,13 @@
 A Zoraxy plugin that shows every request reaching the reverse proxy: a realtime
 view (last 30 minutes, live request feed) and history by hour, day, week and month.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="The dashboard's Week view: key figures, requests per hour by outcome, a world map shaded by country with city dots, and the busiest hosts, paths and countries">
+</picture>
+
+*The Week view, with demo traffic.*
+
 A world map shades each country by its requests in the selected period, and in
 the realtime view draws a ring where each new request comes from. Click a
 country to filter by it. Hover a country to see its last 10 requests (time,
