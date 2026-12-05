@@ -199,6 +199,11 @@ func TestStoreQueryPaths(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	st, _ := NewStore(dir)
 	now := time.Now().UnixMilli()
+	if m := now % hourMs; m < 3*60000 {
+		// The last hour's events sit at minutes 0, 1 and 2: in the first minutes
+		// of an hour they would be later than "now" and fall outside the query.
+		now += 3*60000 - m
+	}
 	base := now - now%hourMs - 49*hourMs
 	n := 0
 	for h := int64(0); h < 50; h++ { // 3 events per hour over 50 hours

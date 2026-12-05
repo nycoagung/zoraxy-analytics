@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version     = "1.2.0"
+	version     = "1.2.1"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	sniffPath   = "/d_sniff"
 	ingressPath = "/d_capture"
@@ -42,7 +42,7 @@ func main() {
 		ID: pluginID, Name: "Traffic Analytics", Author: "nycoagung",
 		Description:  "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more.",
 		Type:         0,
-		VersionMajor: 1, VersionMinor: 2, VersionPatch: 0,
+		VersionMajor: 1, VersionMinor: 2, VersionPatch: 1,
 		DynamicCaptureSniff: sniffPath, DynamicCaptureIngress: ingressPath, UIPath: uiPath,
 	}
 	rt, err := handshake(spec)

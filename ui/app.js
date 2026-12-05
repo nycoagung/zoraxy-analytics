@@ -195,6 +195,7 @@ function renderChart(d) {
   const c = $('chart');
   const W = c.clientWidth || 900, H = 220, L = 44, R = 8, T = 8, B = 22;
   c.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const hover = chartHover; // redrawing removes the column under the mouse
   c.replaceChildren();
   const s = d.series;
   const max = niceMax(Math.max(1, ...s.map((r) => r[1] + r[2] + r[3] + r[4])));
@@ -226,12 +227,18 @@ function renderChart(d) {
       c.append(tx);
     }
     const hit = svg('rect', { class: 'hit', x: L + i * step, y: T, width: step, height: ph });
-    hit.addEventListener('mousemove', (ev) => showTip(ev, d, r));
-    hit.addEventListener('mouseleave', () => { $('tip').hidden = true; });
+    hit.addEventListener('mousemove', (ev) => { chartHover = { t: r[0], clientX: ev.clientX, clientY: ev.clientY }; showTip(chartHover, d, r); });
+    hit.addEventListener('mouseleave', () => { chartHover = null; $('tip').hidden = true; });
     c.insertBefore(hit, c.firstChild);
   });
+  // Keep an open popup in step with the new numbers, or close it if its
+  // column is gone (the period changed).
+  const cur = hover && s.find((r) => r[0] === hover.t);
+  chartHover = cur ? hover : null;
+  if (cur) showTip(hover, d, cur); else $('tip').hidden = true;
   $('chartTitle').textContent = 'Requests per ' + (d.bucket >= 86400000 ? 'day' : d.bucket >= 3600000 ? 'hour' : 'minute');
 }
+let chartHover = null; // { t: bucket start, clientX, clientY } while the mouse is on a column
 function showTip(ev, d, r) {
   const tip = $('tip');
   const rows = [el('div', { class: 't', text: bucketLabel(d, r[0]) })];
@@ -245,7 +252,7 @@ function showTip(ev, d, r) {
   let x = ev.clientX - box.left + 14;
   if (x + tip.offsetWidth > box.width) x = ev.clientX - box.left - tip.offsetWidth - 14;
   tip.style.left = Math.max(0, x) + 'px';
-  tip.style.top = Math.max(0, ev.clientY - box.top - 20) + 'px';
+  tip.style.top = Math.max(0, Math.min(ev.clientY - box.top - 20, box.height - tip.offsetHeight)) + 'px';
 }
 function renderLegend() {
   $('legend').replaceChildren(...OUTCOMES.map((n, k) => el('span', null, el('i', { class: 'c' + k }), n)));
