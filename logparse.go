@@ -23,18 +23,31 @@ import (
 // cannot be known for certain; such events are marked Odd.
 const logHead = `^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d )?\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)\] \[router:([^\]]*)\] \[origin:([^\]]*)\](?: \[client: ?([^\]]*)\])? \[useragent: ?`
 
+// The method is any HTTP token, as Go's server accepts: a narrower pattern
+// would let a visitor hide a request by sending an unusual method.
+const logMethod = "([!#$%&'*+.^_`|~0-9A-Za-z-]{1,40})"
+
 var (
-	logLineRe      = regexp.MustCompile(logHead + `(.*)\] ([A-Za-z-]{1,20}) (\S+) (\d{3})$`)
-	logLineLenient = regexp.MustCompile(logHead + `(.*?)\] ([A-Za-z-]{1,20}) (.*) (\d{3})$`)
+	logLineRe      = regexp.MustCompile(logHead + `(.*)\] ` + logMethod + ` (\S+) (\d{3})$`)
+	logLineLenient = regexp.MustCompile(logHead + `(.*?)\] ` + logMethod + ` (.*) (\d{3})$`)
 )
 
-const maxField = 512
+const (
+	maxField  = 512
+	maxMethod = 20
+	// Longer log lines are shortened before parsing: the start and the end
+	// (which holds the status) are kept.
+	maxLogLine = 16 << 10
+)
 
+// clip cuts s to n bytes and returns a copy. The copy matters: s is usually a
+// piece of a whole log line or request header, and a plain slice would keep
+// all of that in memory for as long as the event is remembered.
 func clip(s string, n int) string {
 	if len(s) > n {
-		return s[:n]
+		s = s[:n]
 	}
-	return s
+	return strings.Clone(s)
 }
 
 // parseLogLine returns nil for lines that are not access log lines.
@@ -43,12 +56,23 @@ func parseLogLine(line string, loc *time.Location) *Event {
 		return nil
 	}
 	odd := false
+	if len(line) > maxLogLine {
+		line = line[:maxLogLine-64] + line[len(line)-64:]
+		odd = true
+	}
 	m := logLineRe.FindStringSubmatch(line)
 	if m == nil {
 		if m = logLineLenient.FindStringSubmatch(line); m == nil {
 			return nil
 		}
 		odd = true
+	} else if strings.Contains(m[5], "] ") {
+		// The user agent holds something shaped like the end of a line. Either it
+		// imitates one (harmless: the real end was used) or the URI has a space
+		// and its tail was read as the request; the two cannot be told apart.
+		if l := logLineLenient.FindStringSubmatch(line); l != nil && l[5] != m[5] {
+			odd = true
+		}
 	}
 	ts, err := time.ParseInLocation("2006-01-02 15:04:05.000000", m[1], loc)
 	if err != nil {
@@ -58,7 +82,7 @@ func parseLogLine(line string, loc *time.Location) *Event {
 	}
 	status, _ := strconv.Atoi(m[8])
 	e := &Event{
-		T: ts.UnixMilli(), Class: clip(m[2], 96), Method: strings.ToUpper(m[6]),
+		T: ts.UnixMilli(), Class: clip(m[2], 96), Method: strings.ToUpper(clip(m[6], maxMethod)),
 		Status: status, UA: clip(m[5], maxField), Src: "log", Odd: odd,
 	}
 	e.Host, e.Port = splitHostPort(m[3])
@@ -104,26 +128,31 @@ func splitURI(uri string) (path, query string) {
 	return clip(path, maxField), clip(query, maxField)
 }
 
-var sensitiveKey = regexp.MustCompile(`(?i)(pass|pwd|secret|token|key|sig|auth|session|sid|code|otp|credential|jwt|bearer|nonce|email)`)
+var sensitiveKey = regexp.MustCompile(`(?i)(pass|pwd|secret|token|key|sig|auth|session|sid|code|otp|credential|jwt|bearer|nonce|email|state|saml|ticket|hmac|assertion)`)
 
 // maskQuery keeps parameter names and masks values whose name looks secret.
+// Parameters may be separated by & or ; and the separators are kept. It works
+// by name only: a secret under a harmless name, or one in the path, is stored.
 func maskQuery(q string) string {
-	if q == "" {
-		return ""
+	var b strings.Builder
+	for q != "" {
+		end := strings.IndexAny(q, "&;")
+		p, sep := q, ""
+		if end >= 0 {
+			p, sep = q[:end], q[end:end+1]
+		}
+		q = q[len(p)+len(sep):]
+		if k, _, has := strings.Cut(p, "="); has {
+			name, err := url.QueryUnescape(k)
+			if err != nil {
+				name = k
+			}
+			if sensitiveKey.MatchString(name) {
+				p = k + "=***"
+			}
+		}
+		b.WriteString(p)
+		b.WriteString(sep)
 	}
-	parts := strings.Split(q, "&")
-	for i, p := range parts {
-		k, _, has := strings.Cut(p, "=")
-		if !has {
-			continue
-		}
-		name, err := url.QueryUnescape(k)
-		if err != nil {
-			name = k
-		}
-		if sensitiveKey.MatchString(name) {
-			parts[i] = k + "=***"
-		}
-	}
-	return strings.Join(parts, "&")
+	return b.String()
 }

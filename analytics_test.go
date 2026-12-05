@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,6 +46,9 @@ func TestMaskQuery(t *testing.T) {
 	got := maskQuery("page=2&access_token=SECRET&Password=hunter2&flag&q=cats")
 	want := "page=2&access_token=***&Password=***&flag&q=cats"
 	if got != want {
+		t.Fatalf("got %q", got)
+	}
+	if got := maskQuery("a=1;state=abc;SAMLResponse=xyz&b"); got != "a=1;state=***;SAMLResponse=***&b" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -95,7 +100,7 @@ func newTestPipe(t *testing.T) (*Pipeline, *Store) {
 		t.Fatal(err)
 	}
 	cfg := Config{StoreQuery: true, RetentionDays: 90}
-	return NewPipeline(cfg, &GeoDB{}, st), st
+	return NewPipeline(cfg, &GeoDB{}, nil, st), st
 }
 
 func sniffJSON(remote, clientIP, host, uri string, hdr map[string]string) []byte {
@@ -138,19 +143,10 @@ func TestJoinCloudflare(t *testing.T) {
 	st.Flush()
 	raw, _ := os.ReadFile(st.path(dayOf(g.T)))
 	for _, secret := range []string{"do-not-store", "secret+words", "zzz"} {
-		if contains(string(raw), secret) {
+		if strings.Contains(string(raw), secret) {
 			t.Fatalf("stored file contains %q: %s", secret, raw)
 		}
 	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }
 
 func TestForgedHeadersIgnored(t *testing.T) {
@@ -221,7 +217,7 @@ func TestStoreQueryPaths(t *testing.T) {
 		t.Helper()
 		from := base
 		// the ring holds everything: answered from memory
-		r := st.Query(from, now+1, hourMs, 0, nil)
+		r := st.Query(context.Background(), from, now+1, hourMs, 0, nil)
 		if r.Agg.Total != n || r.Agg.Out != [4]int{n - 100, 50, 50, 0} || len(r.Agg.Dims["ip"]) != 3+(n-150) {
 			t.Fatalf("%s ring: total %d out %v", label, r.Agg.Total, r.Agg.Out)
 		}
@@ -229,20 +225,20 @@ func TestStoreQueryPaths(t *testing.T) {
 		st.mu.Lock()
 		st.floor = now
 		st.mu.Unlock()
-		r = st.Query(from, now+1, hourMs, 0, nil) // hourly aggregates
+		r = st.Query(context.Background(), from, now+1, hourMs, 0, nil) // hourly aggregates
 		if r.Agg.Total != n || len(r.Series) != 50 {
 			t.Fatalf("%s hourly: total %d, %d buckets", label, r.Agg.Total, len(r.Series))
 		}
 		f := &Filter{Eq: map[string]string{"host": "b.example", "status": "404"}}
-		r = st.Query(from, now+1, hourMs, 0, f) // filtered file scan
+		r = st.Query(context.Background(), from, now+1, hourMs, 0, f) // filtered file scan
 		if r.Agg.Total != 25 {
 			t.Fatalf("%s filtered: %d", label, r.Agg.Total)
 		}
-		r = st.Query(from+24*hourMs, from+26*hourMs, hourMs, 0, nil)
+		r = st.Query(context.Background(), from+24*hourMs, from+26*hourMs, hourMs, 0, nil)
 		if r.Agg.Total != 6 {
 			t.Fatalf("%s window: %d", label, r.Agg.Total)
 		}
-		rec := st.Recent(from, now+1, 5, f)
+		rec := st.Recent(context.Background(), from, now+1, 5, f)
 		if len(rec) != 5 || rec[0].T < rec[4].T || rec[0].Host != "b.example" {
 			t.Fatalf("%s recent: %+v", label, rec)
 		}
@@ -257,7 +253,7 @@ func TestStoreQueryPaths(t *testing.T) {
 	st.mu.Unlock()
 	st.Add(&Event{T: now, Host: "c.example", IP: "203.0.113.9", Method: "GET", Path: "/", Status: 200})
 	n++
-	if r := st.Query(base, now+1, hourMs, 0, nil); r.Agg.Total != n {
+	if r := st.Query(context.Background(), base, now+1, hourMs, 0, nil); r.Agg.Total != n {
 		t.Fatalf("after add: %d want %d", r.Agg.Total, n)
 	}
 	st.Close()
@@ -408,7 +404,7 @@ func TestLongRequestCountedOnce(t *testing.T) {
 func TestCloudflareHeadersOnlyFromCloudflare(t *testing.T) {
 	st, _ := NewStore(filepath.Join(t.TempDir(), "data"))
 	// 10.0.0.5 is a trusted proxy of the user's own, not Cloudflare
-	p := NewPipeline(Config{TrustedProxies: []string{"10.0.0.5"}}, &GeoDB{}, st)
+	p := NewPipeline(Config{TrustedProxies: []string{"10.0.0.5"}}, &GeoDB{}, nil, st)
 	s, _ := decodeSniff(sniffJSON("10.0.0.5:99", "10.0.0.5", "a.example", "/", map[string]string{
 		"Cf-Connecting-Ip": "1.2.3.4", "Cf-Ray": "abc-AKL", "Cf-Ipcountry": "NZ", "X-Forwarded-For": "203.0.113.77"}))
 	p.OnSniff(s)
@@ -449,9 +445,9 @@ func TestAggCapsAndLoadDuringAdds(t *testing.T) {
 		done <- true
 	}()
 	from := now - now%hourMs
-	st.Query(from, now+1, hourMs, 0, nil)
+	st.Query(context.Background(), from, now+1, hourMs, 0, nil)
 	<-done
-	if r := st.Query(from, now+1, hourMs, 0, nil); r.Agg.Total != 1000 {
+	if r := st.Query(context.Background(), from, now+1, hourMs, 0, nil); r.Agg.Total != 1000 {
 		t.Fatalf("total %d, want 1000", r.Agg.Total)
 	}
 }

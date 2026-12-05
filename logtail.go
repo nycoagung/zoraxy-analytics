@@ -28,12 +28,13 @@ type Tailer struct {
 	minT                   func() int64 // lines older than this are skipped
 	onLine                 func(e *Event, rawURI string)
 
-	st    tailState
-	saved tailState
-	f     *os.File
-	rd    *bufio.Reader
-	Found bool   // a log file was found
-	Err   string // last problem, for the status page
+	st      tailState
+	saved   tailState
+	saveErr bool
+	f       *os.File
+	rd      *bufio.Reader
+	Found   bool   // a log file was found
+	Err     string // last problem, for the status page
 }
 
 func NewTailer(cfg Config, onLine func(*Event, string)) *Tailer {
@@ -41,15 +42,24 @@ func NewTailer(cfg Config, onLine func(*Event, string)) *Tailer {
 		statePath: filepath.Join(cfg.DataDir, "state.json")}
 	t.minT = func() int64 { return time.Now().AddDate(0, 0, -cfg.RetentionDays).UnixMilli() }
 	if b, err := os.ReadFile(t.statePath); err == nil {
-		json.Unmarshal(b, &t.st)
+		if err := json.Unmarshal(b, &t.st); err != nil {
+			logf("%s is damaged (%v): the position in the access log is lost", t.statePath, err)
+			t.st = tailState{}
+		}
 		t.st.File = filepath.Base(t.st.File)
 	}
 	return t
 }
 
+// Status describes the tailer for the status page.
+func (t *Tailer) Status() map[string]any {
+	return map[string]any{"dir": t.dir, "found": t.Found, "file": t.st.File, "offset": t.st.Offset, "error": t.Err}
+}
+
+var logFileRe = regexp.MustCompile(`_(\d{4})-(\d{1,2})\.log$`)
+
 // files returns the log file names, oldest month first.
 func (t *Tailer) files() []string {
-	re := regexp.MustCompile(`^` + regexp.QuoteMeta(t.prefix) + `_(\d{4})-(\d{1,2})\.log$`)
 	ents, err := os.ReadDir(t.dir)
 	if err != nil {
 		t.Err = err.Error()
@@ -61,10 +71,9 @@ func (t *Tailer) files() []string {
 	}
 	var list []lf
 	for _, e := range ents {
-		if m := re.FindStringSubmatch(e.Name()); m != nil && !e.IsDir() {
-			y, _ := strconv.Atoi(m[1])
-			mo, _ := strconv.Atoi(m[2])
-			list = append(list, lf{e.Name(), y*100 + mo})
+		// exactly <prefix>_YYYY-M.log
+		if key := fileKey(e.Name()); key != 0 && !e.IsDir() && t.prefix+logFileRe.FindString(e.Name()) == e.Name() {
+			list = append(list, lf{e.Name(), key})
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].key < list[j].key })
@@ -132,7 +141,7 @@ func (t *Tailer) Poll(maxLines int) bool {
 		default: // the saved file is gone (rotated or archived): take the next newer one
 			name = ""
 			for _, f := range files {
-				if fileKey(f, t.prefix) > fileKey(t.st.File, t.prefix) {
+				if fileKey(f) > fileKey(t.st.File) {
 					name, off = f, 0
 					break
 				}
@@ -187,7 +196,7 @@ func (t *Tailer) atEOF() bool {
 	}
 	files := t.files()
 	for _, f := range files {
-		if fileKey(f, t.prefix) > fileKey(t.st.File, t.prefix) {
+		if fileKey(f) > fileKey(t.st.File) {
 			return t.open(f, 0)
 		}
 	}
@@ -198,8 +207,9 @@ func (t *Tailer) atEOF() bool {
 	return false
 }
 
-func fileKey(name, prefix string) int {
-	m := regexp.MustCompile(`_(\d{4})-(\d{1,2})\.log$`).FindStringSubmatch(name)
+// fileKey orders log files by month: 202612 for zr_2026-12.log, 0 for other names.
+func fileKey(name string) int {
+	m := logFileRe.FindStringSubmatch(name)
 	if m == nil {
 		return 0
 	}
@@ -215,7 +225,14 @@ func (t *Tailer) SaveState() {
 	}
 	b, _ := json.Marshal(t.st)
 	tmp := t.statePath + ".tmp"
-	if os.WriteFile(tmp, b, 0o600) == nil && os.Rename(tmp, t.statePath) == nil {
-		t.saved = t.st
+	err := os.WriteFile(tmp, b, 0o600)
+	if err == nil {
+		err = os.Rename(tmp, t.statePath)
+	}
+	if err == nil {
+		t.saved, t.saveErr = t.st, false
+	} else if !t.saveErr { // say it once, not every second
+		t.saveErr = true
+		logf("cannot save the access log position: %v", err)
 	}
 }

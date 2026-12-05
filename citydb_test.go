@@ -158,17 +158,16 @@ func TestCityOnEvents(t *testing.T) {
 	if geo.Country("1.1.1.1") != "AU" || geo.Country("8.8.8.8") != "US" {
 		t.Fatal("the embedded country data changed; pick other test addresses")
 	}
-	p := NewPipeline(Config{StoreQuery: true}, geo, st)
-	p.city = NewCityDB(dir)
+	p := NewPipeline(Config{StoreQuery: true}, geo, NewCityDB(dir), st)
 	ms := time.Now().UnixMilli()
 	for i, ip := range []string{"8.8.8.8", "1.1.1.1", "1.1.1.2", "192.168.1.5"} {
 		p.OnLogLine(&Event{T: ms + int64(i), Host: "a.example", IP: ip, Method: "GET", Path: "/", Status: 200, Class: "host"}, "/")
 	}
-	r := st.Query(ms-hourMs, ms+hourMs, hourMs, 0, nil)
+	r := st.Query(context.Background(), ms-hourMs, ms+hourMs, hourMs, 0, nil)
 	if c := r.Agg.Dims["city"]; r.Agg.Total != 4 || len(c) != 1 || c["Brisbane, Queensland, AU"] != 2 {
 		t.Fatalf("total %d, cities %v", r.Agg.Total, c)
 	}
-	got := st.Recent(ms-hourMs, ms+hourMs, 10, &Filter{Eq: map[string]string{"city": "Brisbane, Queensland, AU"}})
+	got := st.Recent(context.Background(), ms-hourMs, ms+hourMs, 10, &Filter{Eq: map[string]string{"city": "Brisbane, Queensland, AU"}})
 	if len(got) != 2 || got[0].City != "Brisbane" || got[0].Reg != "Queensland" || got[0].Lat != -27.47 || got[0].Lon != 153.03 {
 		t.Fatalf("city filter: %+v", got)
 	}

@@ -2,7 +2,7 @@ package main
 
 // City lookup from a city-level IP database in MaxMind DB format, kept in
 // ./geo/ beside the binary. Such a database is far too large to embed (about
-// 130 MB), so the plugin fetches it itself: the DB-IP "IP to City Lite" data
+// 130 MB on disk), so the plugin fetches it itself: the DB-IP "IP to City Lite" data
 // (CC BY 4.0, https://db-ip.com) as republished by the ip-location-db project
 // on the npm registry. It checks for a newer copy once a week. Only the
 // registry is contacted, and no visitor data is sent; lookups are local.
@@ -76,7 +76,10 @@ type CityDB struct {
 func NewCityDB(dir string) *CityDB {
 	c := &CityDB{dir: filepath.Join(dir, "geo")}
 	if b, err := os.ReadFile(filepath.Join(c.dir, "city.json")); err == nil {
-		json.Unmarshal(b, &c.st)
+		if err := json.Unmarshal(b, &c.st); err != nil {
+			logf("geo/city.json is damaged (%v): the city database will be checked again", err)
+			c.st = cityState{}
+		}
 	}
 	if left, _ := filepath.Glob(filepath.Join(c.dir, "*.mmdb.tmp")); len(left) > 0 {
 		for _, f := range left { // a download that was cut short
@@ -126,8 +129,11 @@ func (c *CityDB) Loaded() bool {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.v4 != nil || c.v6 != nil
+	return c.loaded()
 }
+
+// loaded is Loaded for callers that hold the lock.
+func (c *CityDB) loaded() bool { return c.v4 != nil || c.v6 != nil }
 
 // Lookup returns the city for an address. ok is false when the database has
 // no city for it (or there is no database).
@@ -232,7 +238,7 @@ func (c *CityDB) Status() map[string]any {
 			built = m.built
 		}
 	}
-	return map[string]any{"loaded": c.v4 != nil || c.v6 != nil, "files": c.files, "built": built * 1000,
+	return map[string]any{"loaded": c.loaded(), "files": c.files, "built": built * 1000,
 		"version": c.st.Version, "checked": c.st.Checked * 1000, "downloading": c.busy, "error": c.err}
 }
 
@@ -253,7 +259,7 @@ func (c *CityDB) set(busy bool, err error) {
 func (c *CityDB) Run(ctx context.Context) {
 	wait := 5 * time.Second
 	c.mu.RLock()
-	if next := time.Until(time.Unix(c.st.Checked, 0).Add(cityCheckEvery)); (c.v4 != nil || c.v6 != nil) && c.st.Version != "" && next > wait {
+	if next := time.Until(time.Unix(c.st.Checked, 0).Add(cityCheckEvery)); c.loaded() && c.st.Version != "" && next > wait {
 		wait = min(next, cityCheckEvery) // a clock that was once ahead must not postpone this for ever
 	}
 	c.mu.RUnlock()
@@ -355,7 +361,11 @@ func (c *CityDB) update(ctx context.Context) error {
 	c.st = cityState{Version: meta.Version, Checked: time.Now().Unix()}
 	b, _ := json.Marshal(c.st)
 	c.mu.Unlock()
-	return os.WriteFile(filepath.Join(c.dir, "city.json"), b, 0o644)
+	tmp := filepath.Join(c.dir, "city.json.tmp")
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(c.dir, "city.json"))
 }
 
 // fetch downloads the package, checks it against the registry's SHA-512, and

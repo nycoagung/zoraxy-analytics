@@ -41,9 +41,11 @@ func (g *GeoDB) open(dir, name string) (io.ReadCloser, string) {
 	for _, n := range []string{name, name + ".gz"} {
 		if f, err := os.Open(filepath.Join(dir, "geo", n)); err == nil {
 			if strings.HasSuffix(n, ".gz") {
-				if zr, err := gzip.NewReader(f); err == nil {
+				zr, err := gzip.NewReader(f)
+				if err == nil {
 					return zr, "file"
 				}
+				logf("geo/%s cannot be read (%v): using the built-in country data", n, err)
 				f.Close()
 				continue
 			}

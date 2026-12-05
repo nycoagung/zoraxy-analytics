@@ -10,17 +10,27 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	version     = "1.3.1"
+	version     = "1.4.0"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	sniffPath   = "/d_sniff"
 	ingressPath = "/d_capture"
+
+	pollLines  = 20000 // log lines read between two checkpoints
+	sweepEvery = 15 * time.Second
 )
+
+// verPart returns one number of the version, so it is written in one place.
+func verPart(i int) int {
+	n, _ := strconv.Atoi(strings.Split(version, ".")[i])
+	return n
+}
 
 func logf(format string, a ...any) { fmt.Printf("[analytics] "+format+"\n", a...) }
 
@@ -43,7 +53,7 @@ func main() {
 		ID: pluginID, Name: "Traffic Analytics", Author: "nycoagung",
 		Description:  "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more.",
 		Type:         0,
-		VersionMajor: 1, VersionMinor: 3, VersionPatch: 1,
+		VersionMajor: verPart(0), VersionMinor: verPart(1), VersionPatch: verPart(2),
 		DynamicCaptureSniff: sniffPath, DynamicCaptureIngress: ingressPath, UIPath: uiPath,
 	}
 	rt, err := handshake(spec)
@@ -65,8 +75,7 @@ func main() {
 	app := &App{cfg: cfg, geo: &GeoDB{}, store: store, started: time.Now(), zoraxyVersion: rt.RuntimeConst.ZoraxyVersion}
 	app.geo.Load(dir)         // about a second; done before the backfill so old lines get a country too
 	app.city = NewCityDB(dir) // opens a database already on disk, so backfilled lines get a city too
-	app.pipe = NewPipeline(cfg, app.geo, store)
-	app.pipe.city = app.city
+	app.pipe = NewPipeline(cfg, app.geo, app.city, store)
 	app.tail = NewTailer(cfg, app.pipe.OnLogLine)
 
 	srv := &http.Server{
@@ -75,7 +84,8 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go app.loop(ctx)
+	loopDone := make(chan struct{})
+	go func() { app.loop(ctx); close(loopDone) }()
 	if cfg.CityUpdate {
 		go app.city.Run(ctx)
 	}
@@ -90,14 +100,19 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	<-loopDone // nothing may be stored after the last checkpoint
 	app.checkpoint()
 	store.Close()
 }
 
 // checkpoint writes buffered events to disk and then records the log position,
-// in that order, so a crash can repeat a few lines but never lose them.
+// in that order, so a crash of the plugin can repeat a few lines but never
+// lose them. While the disk refuses writes the position is not recorded, so a
+// restart reads those lines again.
 func (a *App) checkpoint() {
-	a.store.Flush()
+	if a.store.Flush() != nil {
+		return
+	}
 	a.mu.Lock()
 	a.tail.SaveState()
 	a.mu.Unlock()
@@ -111,7 +126,7 @@ func (a *App) loop(ctx context.Context) {
 	for {
 		for more := true; more && ctx.Err() == nil; {
 			a.mu.Lock()
-			more = a.tail.Poll(20000)
+			more = a.tail.Poll(pollLines)
 			a.catchingUp = more
 			a.mu.Unlock()
 			a.checkpoint()
@@ -120,7 +135,7 @@ func (a *App) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			if now.Sub(lastSweep) > 15*time.Second {
+			if now.Sub(lastSweep) > sweepEvery {
 				a.pipe.Sweep(now)
 				lastSweep = now
 			}

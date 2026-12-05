@@ -18,8 +18,9 @@ plugin assigned to a host it adds: referrer, HTTP protocol, scheme, destination
 port, source port, connecting address, real visitor IP behind Cloudflare,
 Cloudflare edge and language.
 
-Written against Zoraxy 3.3.6. Standard library only, no outside requests, no
-CDN, data stays in the plugin folder.
+Written against Zoraxy 3.3.6, for Linux hosts. Standard library only, no CDN,
+and data stays in the plugin folder. The only outside request is the optional
+[city database](#city-database) download.
 
 ## How it gets the data
 
@@ -37,8 +38,8 @@ everything in the first row.
 Needs Docker only.
 
 ```sh
-./build.sh        # dist/trafficanalytics_linux_amd64 and _arm64
-./build.sh test   # unit tests
+./build.sh        # tests, then dist/trafficanalytics_linux_amd64 and _arm64
+./build.sh test   # gofmt check, go vet and the unit tests only
 ```
 
 ## Install from the Zoraxy plugin store
@@ -77,18 +78,20 @@ the plugin after changing it.
 | Key | Default | Meaning |
 |---|---|---|
 | `log_dir` | `../../log` | Zoraxy log folder, relative to the plugin folder or absolute |
+| `log_prefix` | `zr` | Start of the log file names (`zr_YYYY-M.log`) |
+| `data_dir` | `data` | Where requests are stored, relative to the plugin folder or absolute |
 | `retention_days` | 90 | Days of requests kept |
 | `store_query` | true | Keep query strings (values of names like token, key, password are masked) |
 | `mask_ips` | false | Store only /24 (IPv4) and /48 (IPv6) prefixes |
 | `backfill` | true | Read existing log files on first start |
-| `trusted_proxies` | Cloudflare's ranges | Addresses whose forwarding headers are believed |
+| `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them. The `CF-*` headers are believed only from Cloudflare's own ranges either way |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded |
 | `city_update` | true | Download the city database and check weekly for a newer one |
 
 ## City database
 
 Cities and exact map positions come from a city-level IP database, which is
-too large to build in (about 135 MB on disk). The plugin fetches it itself:
+too large to build in (about 130 MB on disk). The plugin fetches it itself:
 
 - On first start, and then once a week, it asks `registry.npmjs.org` for the
   current `@ip-location-db/dbip-city-mmdb` package (DB-IP "IP to City Lite"
@@ -119,6 +122,17 @@ too large to build in (about 135 MB on disk). The plugin fetches it itself:
 - All displayed values are attacker-controlled; the page writes them as text
   only and a strict Content-Security-Policy allows no inline or outside script.
 - Data files are created with owner-only permissions in `data/`.
+- The local port has no login of its own. Another user or program on the
+  Zoraxy host can read the dashboard's data through it, and can post made-up
+  requests to the hook. Treat the host as trusted, as Zoraxy itself does for
+  its plugins. A web page open in a browser on that host cannot post to the
+  hook.
+- Query masking goes by parameter name. A secret under a harmless name, or one
+  that is part of the path (a share link, a webhook address), is stored as it
+  is; set `store_query` to false or use `ignore_hosts` where that matters.
+- With `mask_ips` on, the city found for the full address is still stored.
+- A request with a very long address or user agent is cut to 512 bytes per
+  field; a log line over 16 KB is shortened before it is read.
 
 ## Limits
 
@@ -133,7 +147,16 @@ too large to build in (about 135 MB on disk). The plugin fetches it itself:
 - Zoraxy shows plugins in a sandboxed frame that blocks downloads: for Export
   CSV, open the plugin page in its own tab (the page shows the address).
 - Aggregates keep at most a fixed number of distinct values per hour (for
-  example 1,000 paths, 5,000 IPs); the rest are counted as "(other)".
+  example 1,000 paths, 5,000 IPs), first come first kept; the rest are counted
+  as "(other)". A result for a longer period holds up to eight times that.
+  When the limit is reached, "Unique client IPs" shows a `+`.
+- A connection open for more than six hours (a long websocket) is counted
+  twice: once when the wait for its log line ends, once when the line arrives.
+- Export CSV stops at 1,000,000 rows.
+- In time zones on a half hour, Week and Month are counted in whole UTC hours,
+  so the period and each daily bar are off by that half hour.
+- Events are written to disk about once a second and are not synced: a crash
+  of the plugin loses nothing, a power cut can lose the last seconds.
 - Stream (TCP/UDP) proxies are not HTTP requests and are not covered.
 
 Map outlines: Natural Earth (public domain), built into `ui/world.json` by

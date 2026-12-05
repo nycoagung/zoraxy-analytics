@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"embed"
 	"encoding/csv"
 	"encoding/json"
@@ -31,6 +32,21 @@ func secure(h http.Handler) http.Handler {
 	})
 }
 
+// static lets the browser keep the page's own files (the map outlines are the
+// big one) and ask only whether they changed; they change with the version.
+func static(h http.Handler) http.Handler {
+	etag := `"` + version + `"`
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", etag)
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func getOnly(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -41,12 +57,34 @@ func getOnly(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+// writeJSON compresses when the browser accepts it: the dashboard asks for a
+// summary every few seconds, all day.
+func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	json.NewEncoder(w).Encode(v)
+	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		json.NewEncoder(w).Encode(v)
+		return
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Vary", "Accept-Encoding")
+	zw, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	json.NewEncoder(zw).Encode(v)
+	zw.Close()
 }
 
 type window struct{ from, to, bucket, offset int64 }
+
+const (
+	maxShift     = 400     // periods one may page back
+	maxTZ        = 14 * 60 // minutes; the widest real UTC offset
+	mapCountries = 300     // countries sent for the map, whatever "top" is
+	mapCities    = 200     // cities sent for the map; the page draws this many dots
+	maxExport    = 1000000 // rows in one CSV export
+	maxSniff     = 1 << 20 // bytes of one sniff payload
+	csvLatCol    = 7
+	csvLonCol    = 8
+	defaultTop   = 10
+)
 
 var ranges = map[string]struct{ span, bucket int64 }{
 	"30m": {30 * 60000, 60000},
@@ -66,11 +104,11 @@ func parseWindow(r *http.Request, now time.Time) (window, string) {
 		name, rg = "30m", ranges["30m"]
 	}
 	shift, _ := strconv.ParseInt(q.Get("shift"), 10, 64)
-	if shift < 0 || shift > 400 {
+	if shift < 0 || shift > maxShift {
 		shift = 0
 	}
 	tz, _ := strconv.ParseInt(q.Get("tz"), 10, 64)
-	if tz < -840 || tz > 840 {
+	if tz < -maxTZ || tz > maxTZ {
 		tz = 0
 	}
 	w := window{bucket: rg.bucket}
@@ -136,9 +174,9 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	f := parseFilter(r)
 	top, _ := strconv.Atoi(r.URL.Query().Get("top"))
 	if top < 1 || top > 1000 {
-		top = 10
+		top = defaultTop
 	}
-	res := a.store.Query(win.from, win.to, win.bucket, win.offset, f)
+	res := a.store.Query(r.Context(), win.from, win.to, win.bucket, win.offset, f)
 	type dimOut struct {
 		Distinct int  `json:"distinct"`
 		Top      []kv `json:"top"`
@@ -150,8 +188,11 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		n := top
-		if (d == "cc" || d == "city") && n < 300 {
-			n = 300 // the map needs every country, and the busiest cities
+		if d == "cc" && n < mapCountries { // the map needs every country
+			n = mapCountries
+		}
+		if d == "city" && n < mapCities { // and the busiest cities
+			n = mapCities
 		}
 		dm[d] = dimOut{len(m), topN(m, n)}
 	}
@@ -173,12 +214,12 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		series = append(series, row)
 	}
 	n := now.UnixMilli()
-	ips5, _ := a.store.Active(n-5*60000, f)
-	_, req1 := a.store.Active(n-60000, f)
-	writeJSON(w, map[string]any{
+	ips5, req1 := a.store.Active(n, f)
+	_, capped := res.Agg.Dims["ip"][otherLabel] // more addresses than are counted one by one
+	writeJSON(w, r, map[string]any{
 		"range": name, "from": win.from, "to": win.to, "bucket": win.bucket, "now": n,
 		"total": res.Agg.Total, "out": res.Agg.Out, "bots": res.Agg.Bots,
-		"unique_ips": uniques(res.Agg.Dims["ip"]), "active_ips_5m": ips5, "req_last_min": req1,
+		"unique_ips": uniques(res.Agg.Dims["ip"]), "unique_ips_capped": capped, "active_ips_5m": ips5, "req_last_min": req1,
 		"series": series, "dims": dm, "city_loc": locs,
 	})
 }
@@ -190,7 +231,8 @@ func (a *App) handleLive(w http.ResponseWriter, r *http.Request) {
 		limit = 60
 	}
 	ev, seq := a.store.Since(since, limit, parseFilter(r))
-	writeJSON(w, map[string]any{"seq": seq, "now": time.Now().UnixMilli(), "events": wire(ev)})
+	// boot tells the page that the plugin restarted and sequence numbers began again
+	writeJSON(w, r, map[string]any{"seq": seq, "boot": a.started.UnixMilli(), "now": time.Now().UnixMilli(), "events": wire(ev)})
 }
 
 func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +241,7 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if limit < 1 || limit > 2000 {
 		limit = 200
 	}
-	writeJSON(w, map[string]any{"events": wire(a.store.Recent(win.from, win.to, limit, parseFilter(r)))})
+	writeJSON(w, r, map[string]any{"events": wire(a.store.Recent(r.Context(), win.from, win.to, limit, parseFilter(r)))})
 }
 
 // wireEvent adds the sequence number, which is not stored.
@@ -233,7 +275,7 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 		"device", "os", "client", "bot", "referrer", "referrer_path", "protocol", "scheme", "via", "peer", "source_port",
 		"cf_edge", "language", "source", "user_agent"})
 	rows := 0
-	a.store.Scan(win.from, win.to, parseFilter(r), func(e *Event) bool {
+	a.store.Scan(r.Context(), win.from, win.to, parseFilter(r), func(e *Event) bool {
 		lat, lon := "", ""
 		if e.Lat != 0 || e.Lon != 0 {
 			lat, lon = strconv.FormatFloat(e.Lat, 'f', -1, 64), strconv.FormatFloat(e.Lon, 'f', -1, 64)
@@ -242,12 +284,12 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 			e.Path, e.Query, strconv.Itoa(e.Status), e.Class, e.Dev, e.OS, e.Br, e.Bot, e.Ref, e.RefP, e.Proto, e.Sch,
 			e.Via, e.Peer, itoa0(e.SPort), e.Edge, e.Lang, e.Src, e.UA}
 		for j := range row {
-			if j != 7 && j != 8 { // latitude and longitude are numbers we made; a leading minus is not a formula
+			if j != csvLatCol && j != csvLonCol { // latitude and longitude are numbers we made; a leading minus is not a formula
 				row[j] = csvSafe(row[j])
 			}
 		}
 		rows++
-		return cw.Write(row) == nil && rows < 1000000
+		return cw.Write(row) == nil && rows < maxExport
 	})
 	cw.Flush()
 }
@@ -270,11 +312,11 @@ func itoa0(n int) string {
 
 func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
-	tail := map[string]any{"dir": a.cfg.LogDir, "found": a.tail.Found, "file": a.tail.st.File,
-		"offset": a.tail.st.Offset, "error": a.tail.Err, "catching_up": a.catchingUp}
+	tail := a.tail.Status()
+	tail["catching_up"] = a.catchingUp
 	a.mu.Unlock()
 	ready, n, src := a.geo.Ready()
-	writeJSON(w, map[string]any{
+	writeJSON(w, r, map[string]any{
 		"version": version, "zoraxy": a.zoraxyVersion, "started": a.started.UnixMilli(), "now": time.Now().UnixMilli(),
 		"log": tail, "pipeline": a.pipe.Counters(), "store": a.store.Stats(),
 		"geo":    map[string]any{"ready": ready, "ranges": n, "source": src},
@@ -286,11 +328,20 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 // handleSniff receives every request of the hosts the plugin is assigned to.
 // It always answers "skip", so the plugin never handles or delays traffic
 // beyond this one local call.
+//
+// Only a call shaped like Zoraxy's is recorded. A web page open in a browser
+// on the proxy host cannot make one: JSON content and the request ID header
+// both need a cross-origin permission this server never gives. Another program
+// on the host still can; the port is local and has no login.
 func (a *App) handleSniff(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err == nil && r.Method == http.MethodPost {
-		if s, err := decodeSniff(body); err == nil {
-			a.pipe.OnSniff(s)
+	if r.Method == http.MethodPost && r.Header.Get("X-Zoraxy-RequestID") != "" && r.Header.Get("Origin") == "" &&
+		strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		if body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSniff)); err == nil {
+			if s, err := decodeSniff(body); err == nil {
+				a.pipe.OnSniff(s)
+			} else {
+				a.pipe.BadSniff()
+			}
 		}
 	}
 	w.WriteHeader(http.StatusNotImplemented)
@@ -300,7 +351,7 @@ func (a *App) handleSniff(w http.ResponseWriter, r *http.Request) {
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(uiFS, "ui")
-	mux.Handle(uiPath+"/", secure(http.StripPrefix(uiPath, http.FileServer(http.FS(sub)))))
+	mux.Handle(uiPath+"/", secure(static(http.StripPrefix(uiPath, http.FileServer(http.FS(sub))))))
 	api := func(p string, fn http.HandlerFunc) { mux.Handle(uiPath+"/api/"+p, secure(getOnly(fn))) }
 	api("summary", a.handleSummary)
 	api("live", a.handleLive)

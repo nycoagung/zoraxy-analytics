@@ -5,3 +5,6 @@ config.json
 geo/*.mmdb
 geo/*.mmdb.tmp
 geo/city.json
+geo/city.json.tmp
+geo/geoipv*.csv
+.DS_Store

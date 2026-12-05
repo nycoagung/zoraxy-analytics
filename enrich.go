@@ -67,13 +67,20 @@ type sniffed struct {
 	at                                    time.Time
 	zip, peer                             string // Zoraxy's client IP, connecting address
 	sport                                 int
-	host, method, uri, ua, proto          string
+	host, method, path, query, ua, proto  string
+	key                                   string // its place in Pipeline.pending
+	done                                  bool   // no longer pending
 	hport                                 int
 	referer, lang, cfIP, cfCC, cfRay, xff string
 	xfProto, cfVisitor                    string
 }
 
+// hdr returns one header value. name is in canonical form, which is what
+// Zoraxy sends; the slow search covers anything else.
 func hdr(h map[string][]string, name string) string {
+	if v := h[name]; len(v) > 0 {
+		return clip(v[0], maxField)
+	}
 	for k, v := range h {
 		if strings.EqualFold(k, name) && len(v) > 0 {
 			return clip(v[0], maxField)
@@ -87,25 +94,26 @@ func decodeSniff(body []byte) (*sniffed, error) {
 	if err := json.Unmarshal(body, &p); err != nil {
 		return nil, err
 	}
-	s := &sniffed{at: time.Now(), method: strings.ToUpper(clip(p.Method, 20)), uri: clip(p.RequestURI, 2*maxField+1),
+	s := &sniffed{at: time.Now(), method: strings.ToUpper(clip(p.Method, maxMethod)),
 		proto: clip(p.Proto, 12), ua: hdr(p.Header, "User-Agent")}
+	s.path, s.query = splitURI(p.RequestURI) // cut exactly as a log line's URI is, so the two can be joined
 	s.host, s.hport = splitHostPort(p.Host)
 	s.peer = cleanIP(p.RemoteAddr)
 	if ap, err := netip.ParseAddrPort(p.RemoteAddr); err == nil {
 		s.sport = int(ap.Port())
 	}
 	s.zip = s.peer
-	if p.ClientIP != "" {
-		s.zip = cleanIP(p.ClientIP)
+	if ip := cleanIP(p.ClientIP); ip != "" {
+		s.zip = ip
 	}
 	s.referer = hdr(p.Header, "Referer")
 	s.lang = hdr(p.Header, "Accept-Language")
-	s.cfIP = hdr(p.Header, "CF-Connecting-IP")
-	s.cfCC = hdr(p.Header, "CF-IPCountry")
-	s.cfRay = hdr(p.Header, "CF-Ray")
+	s.cfIP = hdr(p.Header, "Cf-Connecting-Ip")
+	s.cfCC = hdr(p.Header, "Cf-Ipcountry")
+	s.cfRay = hdr(p.Header, "Cf-Ray")
 	s.xff = hdr(p.Header, "X-Forwarded-For")
 	s.xfProto = hdr(p.Header, "X-Forwarded-Proto")
-	s.cfVisitor = hdr(p.Header, "CF-Visitor")
+	s.cfVisitor = hdr(p.Header, "Cf-Visitor")
 	return s, nil
 }
 
@@ -113,7 +121,7 @@ func decodeSniff(body []byte) (*sniffed, error) {
 type Pipeline struct {
 	cfg     Config
 	geo     *GeoDB
-	city    *CityDB // nil-safe; set by main once the pipeline exists
+	city    *CityDB // nil-safe
 	store   *Store
 	trusted []netip.Prefix
 	cf      []netip.Prefix // Cloudflare's own ranges: only these may set CF-* headers
@@ -123,15 +131,17 @@ type Pipeline struct {
 	mu        sync.Mutex
 	pending   map[string][]*sniffed
 	npending  int
+	queue     []*sniffed       // every sniff in arrival order, for eviction; joined ones are marked done
 	hostLogAt map[string]int64 // host -> time of its last access log line
 
 	// counters for the status page
-	LogLines, Sniffs, Joined, Unlogged, Hidden, Ignored uint64
-	LastLog, LastSniff                                  int64
+	LogLines, Sniffs, Joined, Unlogged, Hidden, Ignored, Evicted, BadSniffs uint64
+	LastLog, LastSniff                                                      int64
 }
 
 const (
-	pendingMax = 20000
+	pendingMax  = 20000
+	maxLogHosts = 5000 // hosts remembered as writing log lines
 	// A sniffed request waits this long for its log line when its host has
 	// never produced one (logging switched off for that host).
 	pendingWait = 5 * time.Minute
@@ -140,12 +150,12 @@ const (
 	pendingWaitLogged = 6 * time.Hour
 )
 
-func NewPipeline(cfg Config, geo *GeoDB, st *Store) *Pipeline {
+func NewPipeline(cfg Config, geo *GeoDB, city *CityDB, st *Store) *Pipeline {
 	tp := cfg.TrustedProxies
 	if len(tp) == 0 {
 		tp = cloudflareRanges
 	}
-	p := &Pipeline{cfg: cfg, geo: geo, store: st, trusted: parsePrefixes(tp), cf: parsePrefixes(cloudflareRanges),
+	p := &Pipeline{cfg: cfg, geo: geo, city: city, store: st, trusted: parsePrefixes(tp), cf: parsePrefixes(cloudflareRanges),
 		ignIP: parsePrefixes(cfg.IgnoreIPs), ignHost: map[string]bool{}, pending: map[string][]*sniffed{},
 		hostLogAt: map[string]int64{}}
 	for _, h := range cfg.IgnoreHosts {
@@ -154,10 +164,10 @@ func NewPipeline(cfg Config, geo *GeoDB, st *Store) *Pipeline {
 	return p
 }
 
-// joinKey normalises the URI the same way for both sources.
-func joinKey(host, method, uri string) string {
-	p, q := splitURI(uri)
-	return host + "\x00" + method + "\x00" + p + "?" + q
+// joinKey is the same for a sniffed request and its log line: both sides pass
+// a path and query cut by splitURI.
+func joinKey(host, method, path, query string) string {
+	return host + "\x00" + method + "\x00" + path + "?" + query
 }
 
 // OnSniff is called for every request Zoraxy offers to the plugin.
@@ -166,12 +176,49 @@ func (p *Pipeline) OnSniff(s *sniffed) {
 	defer p.mu.Unlock()
 	p.Sniffs++
 	p.LastSniff = s.at.UnixMilli()
-	if p.npending >= pendingMax {
-		return // under flood the access log alone still records the request
+	// When full, the oldest waiting request gives way. Dropping the new one
+	// instead would let a visitor fill the table with requests that never get
+	// a log line and so switch the headers off for everybody. The request that
+	// gives way is still recorded from its log line, only without headers.
+	for p.npending >= pendingMax && len(p.queue) > 0 {
+		old := p.queue[0]
+		p.queue = p.queue[1:]
+		if !old.done {
+			p.unpend(old)
+			p.Evicted++
+		}
 	}
-	k := joinKey(s.host, s.method, s.uri)
-	p.pending[k] = append(p.pending[k], s)
+	s.key = joinKey(s.host, s.method, s.path, s.query)
+	p.pending[s.key] = append(p.pending[s.key], s)
+	p.queue = append(p.queue, s)
 	p.npending++
+	if len(p.queue) > 2*p.npending+1024 { // mostly joined entries: drop them
+		keep := make([]*sniffed, 0, p.npending+1024)
+		for _, q := range p.queue {
+			if !q.done {
+				keep = append(keep, q)
+			}
+		}
+		p.queue = keep
+	}
+}
+
+// unpend takes s out of the pending table. The caller holds p.mu.
+func (p *Pipeline) unpend(s *sniffed) {
+	list := p.pending[s.key]
+	for i, c := range list {
+		if c == s {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(p.pending, s.key)
+	} else {
+		p.pending[s.key] = list
+	}
+	s.done = true
+	p.npending--
 }
 
 // OnLogLine is called by the log tailer, in file order.
@@ -179,32 +226,24 @@ func (p *Pipeline) OnLogLine(e *Event, rawURI string) {
 	p.mu.Lock()
 	p.LogLines++
 	p.LastLog = e.T
-	if len(p.hostLogAt) < 5000 || p.hostLogAt[e.Host] != 0 {
+	if len(p.hostLogAt) < maxLogHosts || p.hostLogAt[e.Host] != 0 {
 		p.hostLogAt[e.Host] = e.T
 	}
 	var s *sniffed
-	k := joinKey(e.Host, e.Method, rawURI)
-	if list := p.pending[k]; len(list) > 0 {
-		lt := time.UnixMilli(e.T)
-		for i, c := range list {
-			if c.at.After(lt.Add(3 * time.Second)) {
-				continue
-			}
-			if e.IP != "" && c.zip != "" && e.IP != c.zip {
-				continue
-			}
-			s = c
-			list = append(list[:i], list[i+1:]...)
-			p.npending--
-			break
+	path, query := splitURI(rawURI)
+	lt := time.UnixMilli(e.T)
+	for _, c := range p.pending[joinKey(e.Host, e.Method, path, query)] {
+		if c.at.After(lt.Add(3 * time.Second)) {
+			continue
 		}
-		if len(list) == 0 {
-			delete(p.pending, k)
-		} else {
-			p.pending[k] = list
+		if e.IP != "" && c.zip != "" && e.IP != c.zip {
+			continue
 		}
+		s = c
+		break
 	}
 	if s != nil {
+		p.unpend(s)
 		p.Joined++
 	}
 	p.mu.Unlock()
@@ -216,32 +255,32 @@ func (p *Pipeline) OnLogLine(e *Event, rawURI string) {
 func (p *Pipeline) Sweep(now time.Time) {
 	var old []*sniffed
 	p.mu.Lock()
-	for k, list := range p.pending {
-		keep := list[:0]
+	nowMs := now.UnixMilli()
+	for h, at := range p.hostLogAt { // hosts that stopped logging make room for new ones
+		if nowMs-at > dayMs {
+			delete(p.hostLogAt, h)
+		}
+	}
+	for _, list := range p.pending {
 		for _, s := range list {
 			wait := pendingWait
-			if at := p.hostLogAt[s.host]; at != 0 && now.UnixMilli()-at < int64(24*time.Hour/time.Millisecond) {
+			if p.hostLogAt[s.host] != 0 {
 				wait = pendingWaitLogged
 			}
 			if now.Sub(s.at) > wait {
 				old = append(old, s)
-				p.npending--
-			} else {
-				keep = append(keep, s)
 			}
 		}
-		if len(keep) == 0 {
-			delete(p.pending, k)
-		} else {
-			p.pending[k] = keep
-		}
+	}
+	for _, s := range old {
+		p.unpend(s)
 	}
 	p.Unlogged += uint64(len(old))
 	p.mu.Unlock()
 	for _, s := range old {
 		e := &Event{T: s.at.UnixMilli(), Host: s.host, Port: s.hport, IP: s.zip, Method: s.method,
 			UA: s.ua, Class: "unlogged"}
-		e.Path, e.Query = splitURI(s.uri)
+		e.Path, e.Query = s.path, s.query
 		p.finish(e, s)
 	}
 }
@@ -415,10 +454,17 @@ func maskIP(ip string) string {
 	return ip
 }
 
+// BadSniff counts a sniff call whose payload could not be read.
+func (p *Pipeline) BadSniff() {
+	p.mu.Lock()
+	p.BadSniffs++
+	p.mu.Unlock()
+}
+
 func (p *Pipeline) Counters() map[string]any {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return map[string]any{"log_lines": p.LogLines, "sniffs": p.Sniffs, "joined": p.Joined,
-		"unlogged": p.Unlogged, "hidden_client": p.Hidden, "ignored": p.Ignored,
+		"unlogged": p.Unlogged, "hidden_client": p.Hidden, "ignored": p.Ignored, "evicted": p.Evicted, "bad_sniffs": p.BadSniffs,
 		"pending": p.npending, "last_log": p.LastLog, "last_sniff": p.LastSniff}
 }

@@ -23,7 +23,14 @@ const STATUS_TEXT = { 0: 'no log line', 200: 'OK', 201: 'Created', 204: 'No Cont
   502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout', 521: 'Web Server Is Down' };
 const SRC_TEXT = { log: 'Access log only', both: 'Access log + headers', sniff: 'Headers only (no log line)' };
 
-const state = { range: '30m', shift: 0, filters: {}, q: '', paused: false, seq: 0, expanded: {}, gen: 0 };
+const state = { range: '30m', shift: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
+const MAP_CITIES = 200;    // city dots drawn; the server sends this many
+const OTHER = '(other)';   // the server's row for values past its limit
+const EXPANDED_TOP = 200;  // rows in an expanded card
+const FEED_ROWS = 400;     // rows kept in the live list
+const PULSE_MAX_AGE = 8000; // ms: older requests get no ring on the map
+const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000; // ms
+const SLOW_TICKS = 6;      // summary ticks between refreshes of Day, Week and Month
 const framed = window.self !== window.top;
 const tz = -new Date().getTimezoneOffset();
 const nf = new Intl.NumberFormat();
@@ -61,7 +68,7 @@ function countryName(cc) {
   return flag(cc) + name;
 }
 function label(dim, k) {
-  if (k === '(other)') return '(other)';
+  if (k === OTHER) return OTHER;
   switch (dim) {
     case 'cc': return countryName(k);
     case 'city': { // "Sydney, New South Wales, AU"
@@ -69,10 +76,9 @@ function label(dim, k) {
       return i > 0 && /^[A-Z]{2}$/.test(k.slice(i + 2)) ? flag(k.slice(i + 2)) + k.slice(0, i) : k;
     }
     case 'status': return STATUS_TEXT[k] ? k + ' ' + STATUS_TEXT[k] : k;
-    case 'dev': return k.charAt(0).toUpperCase() + k.slice(1);
+    case 'dev': case 'via': return k.charAt(0).toUpperCase() + k.slice(1);
     case 'outcome': return OUTCOMES[OUTCOME_KEYS.indexOf(k)] || k;
     case 'src': return SRC_TEXT[k] || k;
-    case 'via': return k.charAt(0).toUpperCase() + k.slice(1);
     default: return k;
   }
 }
@@ -154,7 +160,8 @@ function renderTiles(d) {
     tiles.push(['Requests per minute', nf.format(d.req_last_min), 'last 60 seconds']);
   }
   tiles.push(['Requests', nf.format(t), periodName()]);
-  tiles.push(['Unique client IPs', nf.format(d.unique_ips), periodName()]);
+  // past the server's limit the rest are counted together, so the figure is a floor
+  tiles.push(['Unique client IPs', nf.format(d.unique_ips) + (d.unique_ips_capped ? '+' : ''), periodName()]);
   tiles.push(['Blocked by Zoraxy', nf.format(d.out[3]), pct(d.out[3], t) + ' of requests']);
   tiles.push(['Errors', nf.format(d.out[1] + d.out[2]), nf.format(d.out[1]) + ' 4xx, ' + nf.format(d.out[2]) + ' 5xx']);
   tiles.push(['Bots and tools', pct(d.bots, t), nf.format(d.bots) + ' requests']);
@@ -289,6 +296,7 @@ async function loadWorld() {
     world = w; // only once the map is complete
     initMapView();
   } catch (e) {
+    console.warn('map not drawn', e);
     $('mapPanel').hidden = true; // the Countries card still has the numbers
     return;
   }
@@ -320,7 +328,7 @@ function renderMap(d) {
   // draw the selected country last so its outline is not covered by neighbours
   const sel = onMap(state.filters.cc) ? mapEls[state.filters.cc] : null;
   if (sel) $('map').insertBefore(sel, document.getElementById('cities'));
-  try { renderCities(d); } catch (e) { /* the shading still stands without the dots */ }
+  try { renderCities(d); } catch (e) { console.warn('city dots not drawn', e); } // the shading still stands
   const lg = [el('span', null, el('i', { class: 'lg none' }), '0')];
   if (mapMax > 0) {
     let prev = 0;
@@ -468,7 +476,7 @@ function renderCities(d) {
   if (!g) return;
   cityCounts = Object.create(null);
   const loc = d.city_loc || {};
-  const top = ((d.dims.city && d.dims.city.top) || []).filter((r) => r.k !== '(other)' && Object.hasOwn(loc, r.k)).slice(0, 200);
+  const top = ((d.dims.city && d.dims.city.top) || []).filter((r) => r.k !== OTHER && Object.hasOwn(loc, r.k)).slice(0, MAP_CITIES);
   const max = top.length ? top[0].n : 1;
   const keep = new Set();
   for (const r of top) {
@@ -564,7 +572,7 @@ function drawMapTip() {
   tip.hidden = false;
   placeMapTip();
 }
-// Loads the list for the hovered country. The list already on show stays up
+// Loads the list for the hovered country or city. The list already on show stays up
 // while a newer one is fetched.
 function loadMapTip() {
   const { dim, key: what } = mapHover;
@@ -640,6 +648,11 @@ function renderCards(d) {
     if (!card) {
       card = el('div', { class: 'card', 'data-dim': dim },
         el('header', null, el('h2', { text: title }), el('small')), el('div', { class: 'rows' }), el('div', { class: 'foot' }));
+      // one handler for all rows: the rows are reused on every refresh
+      card.querySelector('.rows').addEventListener('click', (ev) => {
+        const b = ev.target.closest('button.row');
+        if (b && b.dataset.k !== OTHER) setFilter(dim, b.dataset.k);
+      });
       wrap.append(card);
     }
     const data = (state.expanded[dim] && state.expanded[dim].dims[dim]) || d.dims[dim] || { distinct: 0, top: [] };
@@ -648,26 +661,42 @@ function renderCards(d) {
     rows.classList.toggle('scroll', !!state.expanded[dim]);
     const list = state.expanded[dim] ? data.top : data.top.slice(0, 10);
     const max = list.length ? list[0].n : 1;
-    const kids = list.map((r) => {
-      const fill = el('span', { class: 'fill' });
-      fill.style.width = (100 * r.n / max).toFixed(1) + '%';
-      const text = label(dim, r.k);
-      const active = state.filters[dim] === r.k;
-      const b = el('button', { class: 'row', title: (active ? 'Remove filter: ' : 'Filter by: ') + text },
-        fill, el('span', { class: 'l', text: (active ? '✓ ' : '') + text }), el('span', { class: 'n', text: nf.format(r.n) }), el('span', { class: 'p', text: pct(r.n, d.total) }));
-      if (r.k !== '(other)') b.addEventListener('click', () => setFilter(dim, r.k));
-      return b;
-    });
-    if (!kids.length) kids.push(el('p', { class: 'empty', text: emptyText(dim) }));
-    rows.replaceChildren(...kids);
+    // Rows are updated in place rather than rebuilt, so a row keeps keyboard
+    // focus and a click is never lost to a refresh.
+    if (!list.length) {
+      rows.replaceChildren(el('p', { class: 'empty', text: emptyText(dim) }));
+    } else {
+      if (rows.firstElementChild && rows.firstElementChild.tagName !== 'BUTTON') rows.replaceChildren();
+      while (rows.children.length > list.length) rows.lastElementChild.remove();
+      while (rows.children.length < list.length) {
+        rows.append(el('button', { class: 'row' }, el('span', { class: 'fill' }), el('span', { class: 'l' }), el('span', { class: 'n' }), el('span', { class: 'p' })));
+      }
+      list.forEach((r, i) => {
+        const b = rows.children[i];
+        const text = label(dim, r.k);
+        const active = state.filters[dim] === r.k;
+        b.dataset.k = r.k;
+        b.title = (active ? 'Remove filter: ' : 'Filter by: ') + text;
+        b.setAttribute('aria-pressed', String(active));
+        b.children[0].style.width = (100 * r.n / max).toFixed(1) + '%';
+        b.children[1].textContent = (active ? '✓ ' : '') + text;
+        b.children[2].textContent = nf.format(r.n);
+        b.children[3].textContent = pct(r.n, d.total);
+      });
+    }
     const foot = card.querySelector('.foot');
     foot.replaceChildren();
     if (data.distinct > 10) {
       foot.append(el('button', { class: 'more', text: state.expanded[dim] ? 'Show top 10' : data.distinct <= 200 ? 'Show all ' + nf.format(data.distinct) : 'Show top 200 of ' + nf.format(data.distinct),
         onclick: async () => {
+          const gen = state.gen;
           try {
             if (state.expanded[dim]) delete state.expanded[dim];
-            else state.expanded[dim] = await api('summary', { top: 200, dim });
+            else {
+              const full = await api('summary', { top: EXPANDED_TOP, dim });
+              if (gen !== state.gen) return; // the view changed while this was loading
+              state.expanded[dim] = full;
+            }
             renderCards(lastSummary);
           } catch (e) { /* the live indicator shows connection problems */ }
         } }));
@@ -750,15 +779,20 @@ async function loadFeed() {
       const first = state.seq === 0;
       const d = await api('live', { since: state.seq });
       if (gen !== state.gen) return;
-      if (d.seq < state.seq) body.replaceChildren(); // the plugin restarted
+      if (state.boot && d.boot !== state.boot) { // the plugin restarted: its numbering began again
+        state.boot = d.boot; state.seq = 0;
+        body.replaceChildren();
+        return; // the next poll fills the list afresh
+      }
+      state.boot = d.boot;
       state.seq = d.seq;
       for (const e of d.events) body.prepend(eventRow(e, !first));
       // Rings are for requests from the last few seconds only (by the server's
       // clock), newest first, so a backlog after Resume is not shown as "just now".
       if (!first) for (let i = d.events.length - 1; i >= 0; i--) {
-        if (d.now - d.events[i].t < 8000) pulse(d.events[i]);
+        if (d.now - d.events[i].t < PULSE_MAX_AGE) pulse(d.events[i]);
       }
-      while (body.rows.length > 400) body.deleteRow(-1);
+      while (body.rows.length > FEED_ROWS) body.deleteRow(-1);
     } else {
       const d = await api('events', { limit: 300 });
       if (gen !== state.gen) return;
@@ -814,14 +848,16 @@ async function refresh() {
   const gen = state.gen;
   try {
     const d = await api('summary');
-    for (const dim of Object.keys(state.expanded)) state.expanded[dim] = await api('summary', { top: 200, dim });
+    const full = {};
+    for (const dim of Object.keys(state.expanded)) full[dim] = await api('summary', { top: EXPANDED_TOP, dim });
     if (gen !== state.gen) return; // the view changed meanwhile: do not draw the old one
+    for (const dim of Object.keys(full)) if (state.expanded[dim]) state.expanded[dim] = full[dim]; // not one collapsed meanwhile
     lastSummary = d;
     renderPeriod(d);
     renderTiles(d);
     renderChart(d);
     renderCards(d);
-    try { renderMap(d); } catch (e) { /* a map problem must not stop the rest of the page */ }
+    try { renderMap(d); } catch (e) { console.warn('map not updated', e); } // must not stop the rest of the page
     $('live').className = 'live on';
     $('liveText').textContent = state.shift ? 'history' : 'live';
   } catch (e) {
@@ -866,11 +902,13 @@ function init() {
   }
   window.addEventListener('resize', () => { if (lastSummary) renderChart(lastSummary); });
   refresh(); loadFeed(); loadStatus(); loadWorld();
-  setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, 2000);
+  setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, FEED_EVERY);
+  let ticks = 0;
   setInterval(() => {
-    if (document.hidden || state.shift) return;
-    if (isLive() || Date.now() % 30000 < 5000) refresh();
-  }, 5000);
-  setInterval(() => { if (!document.hidden) loadStatus(); }, 15000);
+    if (document.hidden || state.shift) return; // a past period does not change
+    if (isLive()) refresh();
+    else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // Day, Week, Month: twice a minute
+  }, SUMMARY_EVERY);
+  setInterval(() => { if (!document.hidden) loadStatus(); }, STATUS_EVERY);
 }
 init();

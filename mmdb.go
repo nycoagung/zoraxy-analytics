@@ -22,7 +22,10 @@ var errMMDB = errors.New("mmdb: damaged or unsupported file")
 
 var mmdbMarker = []byte("\xab\xcd\xefMaxMind.com")
 
-const mmdbBudget = 600 // values decoded per record, at most
+const (
+	mmdbBudget = 600  // values decoded per record, at most
+	mmdbMaxStr = 4096 // bytes in one string; city and region names are far shorter
+)
 
 type mmdb struct {
 	data      []byte
@@ -32,7 +35,6 @@ type mmdb struct {
 	ipVer     int   // 4 or 6
 	dataStart int   // file offset of the data section
 	built     int64 // unix seconds
-	kind      string
 }
 
 func openMMDB(path string) (*mmdb, error) {
@@ -85,7 +87,6 @@ func newMMDB(b []byte) (*mmdb, error) {
 	m.recSize = int(toUint(meta["record_size"]))
 	m.ipVer = int(toUint(meta["ip_version"]))
 	m.built = int64(toUint(meta["build_epoch"]))
-	m.kind, _ = meta["database_type"].(string)
 	if (m.recSize != 24 && m.recSize != 28 && m.recSize != 32) || (m.ipVer != 4 && m.ipVer != 6) || m.nodes <= 0 || m.nodes > 1<<30 {
 		return nil, errMMDB
 	}
@@ -273,6 +274,9 @@ func (m *mmdb) decode(off, depth int, budget *int) (any, int, error) {
 	off += size
 	switch typ {
 	case 2: // UTF-8 string
+		if size > mmdbMaxStr { // many pointers to one huge string would cost its size each time
+			return nil, 0, errMMDB
+		}
 		return string(b), off, nil
 	case 3: // double
 		if size != 8 {
