@@ -1,0 +1,24 @@
+[
+ {
+  "IconPath": "",
+  "PluginIntroSpect": {
+   "id": "local.zoraxy.trafficanalytics",
+   "name": "Traffic Analytics",
+   "author": "nycoagung",
+   "author_contact": "",
+   "description": "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more.",
+   "url": "https://github.com/nycoagung/zoraxy-analytics",
+   "type": 0,
+   "version_major": 1,
+   "version_minor": 0,
+   "version_patch": 0,
+   "dynamic_capture_sniff": "/d_sniff",
+   "dynamic_capture_ingress": "/d_capture",
+   "ui_path": "/ui"
+  },
+  "DownloadURLs": {
+   "linux_amd64": "https://github.com/nycoagung/zoraxy-analytics/releases/download/v1.0.0/trafficanalytics_linux_amd64",
+   "linux_arm64": "https://github.com/nycoagung/zoraxy-analytics/releases/download/v1.0.0/trafficanalytics_linux_arm64"
+  }
+ }
+]

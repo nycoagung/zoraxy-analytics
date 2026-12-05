@@ -33,7 +33,19 @@ Needs Docker only.
 ./build.sh test   # unit tests
 ```
 
-## Install
+## Install from the Zoraxy plugin store
+
+In the Zoraxy admin UI open **Plugins → Plugin Store**, add this store source,
+resync and install **Traffic Analytics**:
+
+```
+https://raw.githubusercontent.com/nycoagung/zoraxy-analytics/main/index.json
+```
+
+Zoraxy does not verify downloads; compare the installed binary with
+`SHA256SUMS` in the release if you want to check it.
+
+## Install by hand
 
 On the Zoraxy host, in Zoraxy's working folder (the one holding `log/` and `plugins/`):
 
