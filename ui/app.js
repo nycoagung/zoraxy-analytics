@@ -1,0 +1,481 @@
+'use strict';
+// Dashboard for the Zoraxy Traffic Analytics plugin.
+// Every value shown here comes from request data that a visitor controls, so
+// text is only ever written with textContent, never as HTML.
+
+const OUTCOMES = ['Served', 'Client error (4xx)', 'Server error (5xx)', 'Blocked by Zoraxy'];
+const OUTCOME_KEYS = ['served', 'client error', 'server error', 'blocked'];
+const RANGE_LABEL = { '30m': 'Last 30 minutes', '1h': 'Last hour', '24h': 'Day', '7d': 'Week', '30d': 'Month' };
+
+const CARDS = [
+  ['host', 'Hosts (origin)'], ['path', 'Requested paths'], ['cc', 'Countries'], ['ip', 'Client IPs'],
+  ['ref', 'Referrers'], ['dev', 'Devices'], ['br', 'Browsers and clients'], ['os', 'Operating systems'],
+  ['status', 'Status codes'], ['outcome', 'Outcome'], ['class', 'Zoraxy rule'], ['method', 'Methods'],
+  ['bot', 'Bots and tools'], ['port', 'Destination ports'], ['proto', 'Protocol'], ['sch', 'Scheme'],
+  ['via', 'Arrived via'], ['edge', 'Cloudflare edge'], ['lang', 'Languages'], ['src', 'Data source'],
+];
+const DIM_NAME = Object.fromEntries(CARDS);
+
+const STATUS_TEXT = { 0: 'no log line', 200: 'OK', 201: 'Created', 204: 'No Content', 206: 'Partial Content',
+  301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
+  400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed',
+  418: "I'm a teapot", 429: 'Too Many Requests', 444: 'No Response', 499: 'Client Closed', 500: 'Internal Server Error',
+  502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout', 521: 'Web Server Is Down' };
+const SRC_TEXT = { log: 'Access log only', both: 'Access log + headers', sniff: 'Headers only (no log line)' };
+
+const state = { range: '30m', shift: 0, filters: {}, q: '', paused: false, seq: 0, expanded: {}, gen: 0 };
+const framed = window.self !== window.top;
+const tz = -new Date().getTimezoneOffset();
+const nf = new Intl.NumberFormat();
+let regionNames = null;
+try { regionNames = new Intl.DisplayNames(undefined, { type: 'region' }); } catch (e) { /* older browsers */ }
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  if (props) for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v);
+  }
+  for (const c of kids) if (c != null) n.append(c);
+  return n;
+}
+function svg(tag, attrs) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+  return n;
+}
+
+function flag(cc) {
+  if (!/^[A-Z]{2}$/.test(cc)) return '';
+  return String.fromCodePoint(...[...cc].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65)) + ' ';
+}
+function countryName(cc) {
+  if (!cc) return 'Unknown';
+  if (cc === 'LAN') return 'Local network';
+  let name = cc;
+  try { if (regionNames) name = regionNames.of(cc) || cc; } catch (e) { /* not a region code */ }
+  return flag(cc) + name;
+}
+function label(dim, k) {
+  if (k === '(other)') return '(other)';
+  switch (dim) {
+    case 'cc': return countryName(k);
+    case 'status': return STATUS_TEXT[k] ? k + ' ' + STATUS_TEXT[k] : k;
+    case 'dev': return k.charAt(0).toUpperCase() + k.slice(1);
+    case 'outcome': return OUTCOMES[OUTCOME_KEYS.indexOf(k)] || k;
+    case 'src': return SRC_TEXT[k] || k;
+    case 'via': return k.charAt(0).toUpperCase() + k.slice(1);
+    default: return k;
+  }
+}
+
+// ---------- state in the URL fragment, so a reload keeps the view ----------
+function saveHash() {
+  const p = new URLSearchParams();
+  p.set('range', state.range);
+  if (state.shift) p.set('shift', state.shift);
+  if (state.q) p.set('q', state.q);
+  for (const [k, v] of Object.entries(state.filters)) p.set('f.' + k, v);
+  history.replaceState(null, '', '#' + p.toString());
+}
+function loadHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  if (RANGE_LABEL[p.get('range')]) state.range = p.get('range');
+  state.shift = Math.max(0, parseInt(p.get('shift') || '0', 10) || 0);
+  state.q = p.get('q') || '';
+  for (const [k, v] of p) if (k.startsWith('f.') && Object.hasOwn(DIM_NAME, k.slice(2))) state.filters[k.slice(2)] = v;
+}
+function query(extra) {
+  const p = new URLSearchParams({ range: state.range, shift: state.shift, tz });
+  if (state.q) p.set('q', state.q);
+  for (const [k, v] of Object.entries(state.filters)) p.set('f.' + k, v);
+  for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
+  return p.toString();
+}
+async function api(path, extra) {
+  const r = await fetch('api/' + path + '?' + query(extra), { cache: 'no-store', credentials: 'same-origin' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+// ---------- header, chips ----------
+function renderControls() {
+  for (const b of $('ranges').querySelectorAll('button')) {
+    b.setAttribute('aria-selected', b.dataset.range === state.range ? 'true' : 'false');
+  }
+  $('next').disabled = state.shift === 0;
+  $('search').value = state.q;
+  $('export').href = 'api/export.csv?' + query();
+  const chips = $('chips');
+  chips.replaceChildren();
+  for (const [k, v] of Object.entries(state.filters)) {
+    chips.append(el('button', { class: 'chip', title: 'Remove this filter', onclick: () => { delete state.filters[k]; changed(); } },
+      el('b', { text: DIM_NAME[k] + ': ' }), label(k, v)));
+  }
+  if (state.q) {
+    chips.append(el('button', { class: 'chip', title: 'Remove the search', onclick: () => { state.q = ''; changed(); } },
+      el('b', { text: 'Search: ' }), state.q));
+  }
+  $('pause').hidden = !isLive();
+  $('feedTitle').textContent = isLive() ? 'Live requests' : 'Latest requests in this period';
+}
+const isLive = () => state.shift === 0 && (state.range === '30m' || state.range === '1h');
+
+function setFilter(dim, value) {
+  if (state.filters[dim] === value) delete state.filters[dim]; else state.filters[dim] = value;
+  changed();
+}
+function changed() {
+  saveHash();
+  renderControls();
+  state.gen++; // answers to earlier requests are now stale and get dropped
+  state.seq = 0;
+  $('feed').tBodies[0].replaceChildren();
+  refresh();
+  loadFeed();
+}
+
+// ---------- tiles ----------
+function pct(n, total) { return total ? (100 * n / total).toFixed(n * 10 < total && n ? 1 : 0) + '%' : '0%'; }
+function renderTiles(d) {
+  const t = d.total;
+  const tiles = [];
+  if (state.shift === 0) {
+    tiles.push(['Active visitors', nf.format(d.active_ips_5m), 'client IPs, last 5 minutes']);
+    tiles.push(['Requests per minute', nf.format(d.req_last_min), 'last 60 seconds']);
+  }
+  tiles.push(['Requests', nf.format(t), periodName()]);
+  tiles.push(['Unique client IPs', nf.format(d.unique_ips), periodName()]);
+  tiles.push(['Blocked by Zoraxy', nf.format(d.out[3]), pct(d.out[3], t) + ' of requests']);
+  tiles.push(['Errors', nf.format(d.out[1] + d.out[2]), nf.format(d.out[1]) + ' 4xx, ' + nf.format(d.out[2]) + ' 5xx']);
+  tiles.push(['Bots and tools', pct(d.bots, t), nf.format(d.bots) + ' requests']);
+  $('tiles').replaceChildren(...tiles.map(([k, v, s]) =>
+    el('div', { class: 'tile' }, el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }), el('div', { class: 's', text: s }))));
+}
+function periodName() { return state.shift ? 'selected period' : RANGE_LABEL[state.range].toLowerCase().replace(/^(day|week|month)$/, 'last $1'); }
+
+function fmtTime(ms, withDate) {
+  const d = new Date(ms);
+  const o = { hour: '2-digit', minute: '2-digit' };
+  if (withDate) Object.assign(o, { day: 'numeric', month: 'short' });
+  return d.toLocaleString(undefined, o);
+}
+function renderPeriod(d) {
+  const last = d.range === '30d' ? d.to - 1 : d.to;
+  const txt = d.range === '30d'
+    ? new Date(d.from).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' to ' +
+      new Date(last).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+    : fmtTime(d.from, true) + ' to ' + fmtTime(last, true);
+  $('period').textContent = RANGE_LABEL[d.range] + ': ' + txt;
+}
+
+// ---------- chart: stacked bars by outcome ----------
+function bucketLabel(d, t) {
+  if (d.bucket >= 86400000) return new Date(t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  if (d.bucket >= 3600000) return fmtTime(t, true) + ' to ' + fmtTime(t + d.bucket);
+  return fmtTime(t);
+}
+function axisLabel(d, t) {
+  if (d.bucket >= 86400000) return new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  if (d.range === '7d') return new Date(t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' });
+  return fmtTime(t);
+}
+function niceMax(v) {
+  if (v <= 4) return 4;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 2, 4, 5, 8, 10]) if (v <= m * p) return m * p;
+  return 10 * p;
+}
+function renderChart(d) {
+  const c = $('chart');
+  const W = c.clientWidth || 900, H = 220, L = 44, R = 8, T = 8, B = 22;
+  c.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  c.replaceChildren();
+  const s = d.series;
+  const max = niceMax(Math.max(1, ...s.map((r) => r[1] + r[2] + r[3] + r[4])));
+  const ph = H - T - B, pw = W - L - R;
+  for (let i = 0; i <= 4; i++) {
+    const y = T + ph - (ph * i) / 4;
+    c.append(svg('line', { class: 'gridline', x1: L, x2: W - R, y1: y, y2: y }));
+    const tx = svg('text', { x: L - 6, y: y + 4, 'text-anchor': 'end' });
+    tx.textContent = nf.format((max * i) / 4);
+    c.append(tx);
+  }
+  const step = pw / s.length;
+  const bw = Math.max(1, Math.min(28, step - (step > 6 ? 2 : 0.5)));
+  const every = Math.ceil(s.length / Math.max(2, Math.floor(pw / 90)));
+  s.forEach((r, i) => {
+    const x = L + i * step + (step - bw) / 2;
+    let y = T + ph;
+    for (let k = 0; k < 4; k++) {
+      const v = r[k + 1];
+      if (!v) continue;
+      const h = Math.max(1, (ph * v) / max);
+      y -= h;
+      c.append(svg('rect', { class: 'c' + k, x, y: y + (h > 3 ? 1 : 0), width: bw, height: Math.max(1, h - (h > 3 ? 1 : 0)), rx: bw > 6 ? 2 : 0 }));
+    }
+    const isDayStart = d.range === '7d' ? new Date(r[0]).getHours() === 0 : i % every === 0;
+    if (isDayStart) {
+      const tx = svg('text', { x: L + i * step + step / 2, y: H - 6, 'text-anchor': 'middle' });
+      tx.textContent = axisLabel(d, r[0]);
+      c.append(tx);
+    }
+    const hit = svg('rect', { class: 'hit', x: L + i * step, y: T, width: step, height: ph });
+    hit.addEventListener('mousemove', (ev) => showTip(ev, d, r));
+    hit.addEventListener('mouseleave', () => { $('tip').hidden = true; });
+    c.insertBefore(hit, c.firstChild);
+  });
+  $('chartTitle').textContent = 'Requests per ' + (d.bucket >= 86400000 ? 'day' : d.bucket >= 3600000 ? 'hour' : 'minute');
+}
+function showTip(ev, d, r) {
+  const tip = $('tip');
+  const rows = [el('div', { class: 't', text: bucketLabel(d, r[0]) })];
+  for (let k = 0; k < 4; k++) {
+    rows.push(el('div', { class: 'r' }, el('span', null, el('i', { class: 'c' + k }), OUTCOMES[k]), el('span', { text: nf.format(r[k + 1]) })));
+  }
+  rows.push(el('div', { class: 'r' }, el('span', { text: 'Total' }), el('span', { text: nf.format(r[1] + r[2] + r[3] + r[4]) })));
+  tip.replaceChildren(...rows);
+  tip.hidden = false;
+  const box = $('chart').getBoundingClientRect();
+  let x = ev.clientX - box.left + 14;
+  if (x + tip.offsetWidth > box.width) x = ev.clientX - box.left - tip.offsetWidth - 14;
+  tip.style.left = Math.max(0, x) + 'px';
+  tip.style.top = Math.max(0, ev.clientY - box.top - 20) + 'px';
+}
+function renderLegend() {
+  $('legend').replaceChildren(...OUTCOMES.map((n, k) => el('span', null, el('i', { class: 'c' + k }), n)));
+}
+
+// ---------- breakdown cards ----------
+function renderCards(d) {
+  const wrap = $('cards');
+  for (const [dim, title] of CARDS) {
+    let card = wrap.querySelector(`[data-dim="${dim}"]`);
+    if (!card) {
+      card = el('div', { class: 'card', 'data-dim': dim },
+        el('header', null, el('h2', { text: title }), el('small')), el('div', { class: 'rows' }), el('div', { class: 'foot' }));
+      wrap.append(card);
+    }
+    const data = (state.expanded[dim] && state.expanded[dim].dims[dim]) || d.dims[dim] || { distinct: 0, top: [] };
+    card.querySelector('small').textContent = data.distinct ? nf.format(data.distinct) + (data.distinct === 1 ? ' value' : ' values') : '';
+    const rows = card.querySelector('.rows');
+    rows.classList.toggle('scroll', !!state.expanded[dim]);
+    const max = data.top.length ? data.top[0].n : 1;
+    const kids = data.top.map((r) => {
+      const fill = el('span', { class: 'fill' });
+      fill.style.width = (100 * r.n / max).toFixed(1) + '%';
+      const text = label(dim, r.k);
+      const active = state.filters[dim] === r.k;
+      const b = el('button', { class: 'row', title: (active ? 'Remove filter: ' : 'Filter by: ') + text },
+        fill, el('span', { class: 'l', text: (active ? '✓ ' : '') + text }), el('span', { class: 'n', text: nf.format(r.n) }), el('span', { class: 'p', text: pct(r.n, d.total) }));
+      if (r.k !== '(other)') b.addEventListener('click', () => setFilter(dim, r.k));
+      return b;
+    });
+    if (!kids.length) kids.push(el('p', { class: 'empty', text: emptyText(dim) }));
+    rows.replaceChildren(...kids);
+    const foot = card.querySelector('.foot');
+    foot.replaceChildren();
+    if (data.distinct > 10) {
+      foot.append(el('button', { class: 'more', text: state.expanded[dim] ? 'Show top 10' : data.distinct <= 200 ? 'Show all ' + nf.format(data.distinct) : 'Show top 200 of ' + nf.format(data.distinct),
+        onclick: async () => {
+          try {
+            if (state.expanded[dim]) delete state.expanded[dim];
+            else state.expanded[dim] = await api('summary', { top: 200, dim });
+            renderCards(lastSummary);
+          } catch (e) { /* the live indicator shows connection problems */ }
+        } }));
+    }
+  }
+}
+const NEEDS_TAG = { ref: 1, port: 1, proto: 1, sch: 1, via: 1, edge: 1, lang: 1 };
+function emptyText(dim) {
+  return NEEDS_TAG[dim] ? 'No data. This needs the plugin assigned to your hosts (see the note at the bottom).' : 'No data in this period.';
+}
+
+// ---------- request feed ----------
+function statusCell(e) {
+  const k = e.c && blocked(e.c) ? 3 : e.s >= 500 ? 2 : e.s >= 400 ? 1 : 0;
+  return el('span', { class: 'st', title: OUTCOMES[k] }, el('i', { class: 'c' + k }), e.s ? String(e.s) : '–');
+}
+const BLOCKED = ['blacklist', 'whitelist', 'ratelimit', 'exploit-blocked', 'captcha-required', 'mtls-blocked', 'plugin-deny', 'vdir-block', 'root-no_resp', 'root-teapot'];
+const blocked = (c) => BLOCKED.includes(c.startsWith('plugin-deny') ? 'plugin-deny' : c);
+
+function eventRow(e, fresh) {
+  const cells = [
+    new Date(e.t).toLocaleTimeString(undefined, { hour12: false }) + (isLive() ? '' : ' ' + new Date(e.t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })),
+    countryName(e.cc), e.ip, e.h + (e.port ? ':' + e.port : ''), e.m, e.p + (e.q ? '?' + e.q : ''), null,
+    e.d || '', e.bot || e.br || '', e.ref || '', e.c || '',
+  ];
+  const tr = el('tr', { class: 'ev' + (fresh ? ' new' : '') });
+  cells.forEach((c, i) => {
+    const td = el('td', i === 6 ? { class: 'num' } : null);
+    if (i === 6) td.append(statusCell(e)); else { td.textContent = c; td.title = c; }
+    tr.append(td);
+  });
+  tr.addEventListener('click', () => toggleDetail(tr, e));
+  return tr;
+}
+function toggleDetail(tr, e) {
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains('detail')) { next.remove(); return; }
+  const dl = el('dl', { class: 'dl' });
+  const add = (name, value, dim, raw) => {
+    if (value === undefined || value === '' || value === 0) return;
+    const dd = el('dd', { text: String(value) });
+    if (dim) dd.append(el('button', { text: 'filter', onclick: (ev) => { ev.stopPropagation(); setFilter(dim, raw === undefined ? String(value) : raw); } }));
+    dl.append(el('dt', { text: name }), dd);
+  };
+  add('Time', new Date(e.t).toLocaleString());
+  add('Host', e.h, 'host');
+  add('Destination port', e.port, 'port');
+  add('Scheme', e.sch, 'sch');
+  add('Protocol', e.pr, 'proto');
+  add('Method', e.m, 'method');
+  add('Path', e.p, 'path');
+  add('Query', e.q);
+  add('Status', e.s ? e.s + (STATUS_TEXT[e.s] ? ' ' + STATUS_TEXT[e.s] : '') : 'no access log line', 'status', String(e.s));
+  add('Zoraxy rule', e.c, 'class');
+  add('Client IP', e.ip, 'ip');
+  add('Country', countryName(e.cc), e.cc ? 'cc' : null, e.cc);
+  add('Arrived via', e.via, 'via');
+  add('Connected from', e.peer ? e.peer + (e.sport ? ' port ' + e.sport : '') : (e.sport ? 'source port ' + e.sport : ''));
+  add('Cloudflare edge', e.edge, 'edge');
+  add('Device', e.d, 'dev');
+  add('Operating system', e.os, 'os');
+  add('Browser / client', e.br, 'br');
+  add('Bot / tool', e.bot, 'bot');
+  add('Language', e.lang, 'lang');
+  add('Referrer', e.ref ? e.ref + (e.refp || '') : '', e.ref ? 'ref' : null, e.ref);
+  add('User agent', e.ua);
+  add('Data source', SRC_TEXT[e.src] || e.src);
+  if (e.odd) add('Note', 'The log line for this request was ambiguous (the URI contains a space), so method, path and user agent may have been forged by the sender.');
+  tr.after(el('tr', { class: 'detail' }, el('td', { colspan: 11 }, dl)));
+}
+async function loadFeed() {
+  const body = $('feed').tBodies[0];
+  const gen = state.gen;
+  if (feedBusy) return;
+  feedBusy = true;
+  try {
+    if (isLive()) {
+      if (state.paused) return;
+      const first = state.seq === 0;
+      const d = await api('live', { since: state.seq });
+      if (gen !== state.gen) return;
+      if (d.seq < state.seq) body.replaceChildren(); // the plugin restarted
+      state.seq = d.seq;
+      for (const e of d.events) body.prepend(eventRow(e, !first));
+      while (body.rows.length > 400) body.deleteRow(-1);
+    } else {
+      const d = await api('events', { limit: 300 });
+      if (gen !== state.gen) return;
+      body.replaceChildren(...d.events.map((e) => eventRow(e, false)));
+    }
+    $('feedEmpty').hidden = body.rows.length > 0;
+  } catch (e) { /* the summary poll reports connection problems */ } finally {
+    feedBusy = false;
+    if (gen !== state.gen) loadFeed(); // the view changed while this request was running
+  }
+}
+let feedBusy = false;
+
+// ---------- status line ----------
+function bytes(n) {
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+}
+async function loadStatus() {
+  try {
+    const s = await api('status');
+    const p = s.pipeline;
+    const parts = ['Plugin ' + s.version + (s.zoraxy ? ' on Zoraxy ' + s.zoraxy : ''),
+      nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs) + ' requests seen with headers',
+      s.store.days + ' days stored (' + bytes(s.store.bytes) + '), kept ' + s.config.retention_days + ' days'];
+    if (!s.geo.ready) parts.push('country database still loading');
+    $('status').textContent = parts.join(' · ');
+    const notes = [];
+    if (!s.log.found) notes.push('The Zoraxy access log was not found in ' + s.log.dir + (s.log.error ? ' (' + s.log.error + ')' : '') + '. Set "log_dir" in config.json in the plugin folder, then restart the plugin.');
+    if (s.log.catching_up) notes.push('Reading older log files. History is still filling in.');
+    if (s.store.last_error) notes.push('Storage error: ' + s.store.last_error);
+    if (s.log.found && p.sniffs === 0) notes.push('Only the access log is being read. To also get referrer, protocol, ports, language and the real visitor IP behind Cloudflare, add a tag to your HTTP proxy rules and assign this plugin to that tag (Plugins → Traffic Analytics).');
+    else if (p.hidden_client > 0 && p.joined === 0) notes.push('Some requests show the proxy address instead of the visitor. Assign this plugin to the tag of those hosts to see the real client IP.');
+    const n = $('notice');
+    n.hidden = notes.length === 0;
+    n.replaceChildren(...notes.map((t) => el('div', { text: t })));
+  } catch (e) { /* shown by the live indicator */ }
+}
+
+// ---------- refresh loop ----------
+let lastSummary = null;
+let busy = false;
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  const gen = state.gen;
+  try {
+    const d = await api('summary');
+    for (const dim of Object.keys(state.expanded)) state.expanded[dim] = await api('summary', { top: 200, dim });
+    if (gen !== state.gen) return; // the view changed meanwhile: do not draw the old one
+    lastSummary = d;
+    renderPeriod(d);
+    renderTiles(d);
+    renderChart(d);
+    renderCards(d);
+    $('live').className = 'live on';
+    $('liveText').textContent = state.shift ? 'history' : 'live';
+  } catch (e) {
+    $('live').className = 'live off';
+    $('liveText').textContent = 'not connected';
+  } finally {
+    busy = false;
+    if (gen !== state.gen) refresh();
+  }
+}
+
+function init() {
+  loadHash();
+  renderLegend();
+  renderControls();
+  $('ranges').addEventListener('click', (ev) => {
+    const r = ev.target.dataset.range;
+    if (!r) return;
+    state.range = r; state.shift = 0; state.expanded = {};
+    changed();
+  });
+  $('prev').addEventListener('click', () => { state.shift++; state.expanded = {}; changed(); });
+  $('next').addEventListener('click', () => { if (state.shift > 0) { state.shift--; state.expanded = {}; changed(); } });
+  let timer = null;
+  $('search').addEventListener('input', (ev) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { state.q = ev.target.value.trim(); changed(); }, 350);
+  });
+  $('pause').addEventListener('click', () => {
+    state.paused = !state.paused;
+    $('pause').textContent = state.paused ? 'Resume' : 'Pause';
+  });
+  if (framed) {
+    // Zoraxy shows plugins in a sandboxed frame that blocks downloads and new tabs.
+    $('export').addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const n = $('frameNote');
+      n.hidden = false;
+      n.replaceChildren(el('div', { text: 'Downloads are blocked inside the Zoraxy plugin frame. Open this address in its own browser tab, then use Export CSV there:' }),
+        el('code', { text: location.href }));
+    });
+  }
+  window.addEventListener('resize', () => { if (lastSummary) renderChart(lastSummary); });
+  refresh(); loadFeed(); loadStatus();
+  setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, 2000);
+  setInterval(() => {
+    if (document.hidden || state.shift) return;
+    if (isLive() || Date.now() % 30000 < 5000) refresh();
+  }, 5000);
+  setInterval(() => { if (!document.hidden) loadStatus(); }, 15000);
+}
+init();
