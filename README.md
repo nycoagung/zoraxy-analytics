@@ -1,5 +1,7 @@
 # Zoraxy Traffic Analytics
 
+[![Install: Zoraxy plugin store](https://img.shields.io/badge/Install-Zoraxy%20plugin%20store-2ea44f)](#install-from-the-zoraxy-plugin-store) [![Latest release](https://img.shields.io/github/v/release/nycoagung/zoraxy-analytics?label=release)](https://github.com/nycoagung/zoraxy-analytics/releases/latest)
+
 A Zoraxy plugin that shows every request reaching the reverse proxy: a realtime
 view (last 30 minutes, live request feed) and history by hour, day, week and month.
 
