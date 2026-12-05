@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	version     = "1.4.0"
+	version     = "1.4.1"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	sniffPath   = "/d_sniff"
 	ingressPath = "/d_capture"

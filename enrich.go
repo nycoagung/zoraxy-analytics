@@ -307,8 +307,11 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 		return
 	}
 	if !strings.HasPrefix(e.Via, "proxy (") {
-		if e.CC == "" {
-			e.CC = p.geo.Country(e.IP)
+		// e.CC holds Cloudflare's opinion here, when the request came through
+		// Cloudflare. The plugin's own database decides, so that one address has
+		// one country however it arrived; Cloudflare's answer fills the gaps.
+		if db := p.geo.Country(e.IP); db != "" && (e.CC == "" || !p.cfg.CloudflareCountry) {
+			e.CC = db
 		}
 		// The city is kept only when both databases agree on the country, so a
 		// city never appears under another country's flag.

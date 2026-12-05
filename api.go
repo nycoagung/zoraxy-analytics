@@ -321,7 +321,7 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"log": tail, "pipeline": a.pipe.Counters(), "store": a.store.Stats(),
 		"geo":    map[string]any{"ready": ready, "ranges": n, "source": src},
 		"city":   a.city.Status(),
-		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "city_update": a.cfg.CityUpdate},
+		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "cloudflare_country": a.cfg.CloudflareCountry, "city_update": a.cfg.CityUpdate},
 	})
 }
 

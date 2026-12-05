@@ -5,6 +5,7 @@
   "mask_ips": false,
   "backfill": true,
   "city_update": true,
+  "cloudflare_country": false,
   "trusted_proxies": [],
   "ignore_hosts": [],
   "ignore_ips": []

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1
+
+- The country of a request that comes through Cloudflare is now taken from the
+  built-in database, as for every other request, so one address has one
+  country. Before, Cloudflare's header won and could disagree. Set
+  `"cloudflare_country": true` for the old behaviour. Requests already stored
+  keep the country they were given.
+
 ## 1.4.0
 
 Result of a full review (security, performance, clean-up).

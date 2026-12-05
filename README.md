@@ -86,6 +86,7 @@ the plugin after changing it.
 | `backfill` | true | Read existing log files on first start |
 | `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them. The `CF-*` headers are believed only from Cloudflare's own ranges either way |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded |
+| `cloudflare_country` | false | For requests that come through Cloudflare, take the country from Cloudflare's header instead of the built-in database. Either way the header is used when the database has no answer |
 | `city_update` | true | Download the city database and check weekly for a newer one |
 
 ## City database

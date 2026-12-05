@@ -310,3 +310,33 @@ func TestVersionParts(t *testing.T) {
 		t.Fatalf("version parts %s, version %s", got, version)
 	}
 }
+
+// The database decides the country, also behind Cloudflare; Cloudflare's
+// header is used when the database has no answer, or when the setting asks.
+func TestCountrySourceBehindCloudflare(t *testing.T) {
+	geo := &GeoDB{}
+	geo.Load(t.TempDir())
+	if geo.Country("1.1.1.1") != "AU" {
+		t.Fatal("the embedded country data changed; pick another test address")
+	}
+	for _, c := range []struct {
+		prefer bool
+		geo    *GeoDB
+		want   string
+	}{{false, geo, "AU"}, {true, geo, "FR"}, {false, &GeoDB{}, "FR"}} {
+		st, err := NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := NewPipeline(Config{CloudflareCountry: c.prefer}, c.geo, nil, st)
+		s, _ := decodeSniff(sniffJSON("172.68.1.10:5", "172.68.1.10", "a.example", "/", map[string]string{
+			"Cf-Connecting-Ip": "1.1.1.1", "Cf-Ipcountry": "FR", "Cf-Ray": "8f2c1a2b3c4d5e6f-CDG"}))
+		p.OnSniff(s)
+		p.OnLogLine(&Event{T: time.Now().UnixMilli(), Host: "a.example", IP: "172.68.1.10", Method: "GET", Path: "/", Status: 200, Src: "log"}, "/")
+		ev, _ := st.Since(0, 10, nil)
+		if len(ev) != 1 || ev[0].IP != "1.1.1.1" || ev[0].CC != c.want || ev[0].Via != "cloudflare" {
+			t.Fatalf("prefer=%v: %+v", c.prefer, ev)
+		}
+		st.Close()
+	}
+}
