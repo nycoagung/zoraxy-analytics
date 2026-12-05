@@ -134,6 +134,7 @@ function changed() {
   renderControls();
   state.gen++; // answers to earlier requests are now stale and get dropped
   state.seq = 0;
+  if (mapHover.cc) { stopMapLoad(); mapHover.events = null; } // the open popup's list is for the old view
   $('feed').tBodies[0].replaceChildren();
   refresh();
   loadFeed();
@@ -267,7 +268,7 @@ async function loadWorld() {
     for (const cc of Object.keys(mapEls)) {
       const node = mapEls[cc];
       node.addEventListener('mousemove', (ev) => showMapTip(ev, cc));
-      node.addEventListener('mouseleave', () => { $('mapTip').hidden = true; });
+      node.addEventListener('mouseleave', hideMapTip);
       node.addEventListener('click', () => { if (mapCounts[cc]) setFilter('cc', cc); });
     }
     frag.append(svg('g', { id: 'pulses' }));
@@ -325,19 +326,115 @@ function renderMap(d) {
   $('mapLegend').replaceChildren(...lg);
   $('mapTitle').textContent = isLive() ? 'Live traffic by country' : 'Traffic by country';
   $('mapNote').textContent = off.length ? 'Not on the map: ' + off.join(' \u00b7 ') : '';
+  refreshMapTip();
+}
+// Hovering a country shows its totals at once, then its last 10 requests (IP,
+// host, path) for the current period and filters. The list is fetched after a
+// short pause, so sweeping the mouse across the map does not fire a request
+// per country; only one such request runs at a time, and answers are kept for
+// a few seconds (longer for past periods, where each one reads day files).
+const MAP_RECENT = 10;
+const mapRecent = new Map(); // query -> { at, events }
+// events: null = not loaded yet, false = failed, otherwise the list on show
+const mapHover = { cc: null, x: 0, y: 0, timer: 0, ctl: null, events: null };
+function stopMapLoad() {
+  clearTimeout(mapHover.timer);
+  if (mapHover.ctl) mapHover.ctl.abort();
+  mapHover.ctl = null;
+}
+function hideMapTip() {
+  stopMapLoad();
+  mapHover.cc = null;
+  mapHover.events = null;
+  $('mapTip').hidden = true;
+}
+function placeMapTip() {
+  const tip = $('mapTip');
+  const box = $('map').getBoundingClientRect();
+  const mx = mapHover.x - box.left, my = mapHover.y - box.top;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = mx + 14, y = my - 20;
+  if (x + w > box.width) x = mx - w - 14;
+  if (x < 0) {
+    // No room on either side: go below the pointer, or above, so the popup
+    // does not sit on the country being pointed at.
+    x = Math.min(Math.max(0, mx - w / 2), Math.max(0, box.width - w));
+    y = my + 18;
+    if (y + h > box.height && my - h - 12 >= 0) y = my - h - 12;
+  } else if (y + h > box.height) y = box.height - h;
+  tip.style.left = Math.max(0, x) + 'px';
+  tip.style.top = Math.max(0, y) + 'px';
+}
+function drawMapTip() {
+  const cc = mapHover.cc;
+  if (!cc) return;
+  const tip = $('mapTip');
+  const recent = mapHover.events;
+  const n = mapCounts[cc] || 0;
+  const kids = [el('div', { class: 't', text: countryName(cc) }),
+    el('div', { class: 'r' }, el('span', { text: 'Requests' }), el('span', { text: nf.format(n) })),
+    el('div', { class: 'r' }, el('span', { text: 'Share' }), el('span', { text: pct(n, mapTotal) }))];
+  const dated = !isLive();
+  if (n) {
+    kids.push(el('div', { class: 'h', text: 'Last ' + MAP_RECENT + ' requests' }));
+    if (recent === null) kids.push(el('div', { class: 'm', text: 'Loading…' }));
+    else if (recent === false) kids.push(el('div', { class: 'm', text: 'Could not load the requests.' }));
+    else if (!recent.length) kids.push(el('div', { class: 'm', text: 'None in this period.' }));
+    else {
+      const rows = recent.map((e) => el('tr', null,
+        el('td', { text: (dated ? new Date(e.t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' : '') + new Date(e.t).toLocaleTimeString(undefined, { hour12: false }) }),
+        el('td', { text: e.ip }),
+        el('td', { text: e.h + (e.port ? ':' + e.port : '') }),
+        el('td', { text: e.p + (e.q ? '?' + e.q : '') })));
+      kids.push(el('table', { class: 'recent' + (dated ? ' dated' : '') }, el('tbody', null, ...rows)));
+    }
+  }
+  tip.className = 'tip' + (n ? ' wide' : '');
+  tip.replaceChildren(...kids);
+  tip.hidden = false;
+  placeMapTip();
+}
+// Loads the list for the hovered country. The list already on show stays up
+// while a newer one is fetched.
+function loadMapTip() {
+  const cc = mapHover.cc;
+  stopMapLoad();
+  if (!cc || !mapCounts[cc]) return;
+  const live = isLive();
+  const key = query({ 'f.cc': cc, limit: MAP_RECENT });
+  const hit = mapRecent.get(key);
+  if (hit && Date.now() - hit.at < (live ? 4000 : 60000)) { mapHover.events = hit.events; drawMapTip(); return; }
+  mapHover.timer = setTimeout(async () => {
+    const ctl = new AbortController();
+    mapHover.ctl = ctl;
+    let events = false;
+    try {
+      const r = await fetch('api/events?' + key, { cache: 'no-store', credentials: 'same-origin', signal: ctl.signal });
+      if (r.ok) events = (await r.json()).events || [];
+    } catch (e) { /* shown in the popup */ }
+    if (ctl.signal.aborted) return; // the mouse moved on, or the view changed
+    mapHover.ctl = null;
+    if (events) {
+      if (mapRecent.size > 50) mapRecent.clear();
+      mapRecent.set(key, { at: Date.now(), events });
+    }
+    if (mapHover.cc === cc) { mapHover.events = events; drawMapTip(); }
+  }, live ? 150 : 400);
 }
 function showMapTip(ev, cc) {
-  const tip = $('mapTip');
-  const n = mapCounts[cc] || 0;
-  tip.replaceChildren(el('div', { class: 't', text: countryName(cc) }),
-    el('div', { class: 'r' }, el('span', { text: 'Requests' }), el('span', { text: nf.format(n) })),
-    el('div', { class: 'r' }, el('span', { text: 'Share' }), el('span', { text: pct(n, mapTotal) })));
-  tip.hidden = false;
-  const box = $('map').getBoundingClientRect();
-  let x = ev.clientX - box.left + 14;
-  if (x + tip.offsetWidth > box.width) x = ev.clientX - box.left - tip.offsetWidth - 14;
-  tip.style.left = Math.max(0, x) + 'px';
-  tip.style.top = Math.max(0, ev.clientY - box.top - 20) + 'px';
+  mapHover.x = ev.clientX;
+  mapHover.y = ev.clientY;
+  if (mapHover.cc === cc) { placeMapTip(); return; }
+  mapHover.cc = cc;
+  mapHover.events = null;
+  drawMapTip();
+  loadMapTip();
+}
+// The map was redrawn with new numbers: bring an open popup up to date.
+function refreshMapTip() {
+  if (!mapHover.cc) return;
+  drawMapTip();
+  if (!mapHover.ctl) loadMapTip();
 }
 function pulse(cc) {
   const g = document.getElementById('pulses');

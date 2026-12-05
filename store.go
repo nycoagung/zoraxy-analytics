@@ -540,11 +540,14 @@ func (s *Store) Recent(from, to int64, limit int, f *Filter) []Event {
 	var out []Event
 	s.mu.Lock()
 	if s.ringCovers(from) {
-		s.eachRing(func(e *Event) {
+		// Newest first, stopping at the limit: this runs under the lock that
+		// new events wait on, so it must not copy the whole ring.
+		for i := 1; i <= s.n && len(out) < limit; i++ {
+			e := &s.ring[(s.head-i+ringSize)%ringSize]
 			if e.T >= from && e.T < to && f.Match(e) {
 				out = append(out, *e)
 			}
-		})
+		}
 		s.mu.Unlock()
 	} else {
 		if s.w != nil {

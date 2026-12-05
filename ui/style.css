@@ -131,3 +131,26 @@ tr.detail td { white-space: normal; max-width: none; background: var(--hover); }
 .dl button { border: 0; background: none; color: var(--accent); cursor: pointer; font: inherit; padding: 0 0 0 8px; }
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; }
 @media (prefers-reduced-motion: reduce) { tr.new td { animation: none; } #map .pulse { animation-name: pulsecore; } }
+
+/* map popup: the last requests from the hovered country */
+#mapTip { z-index: 3; }
+#mapTip.wide { width: min(720px, 94%); box-sizing: border-box; }
+.tip .h { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); font-weight: 600; }
+.tip .m { color: var(--muted); }
+.tip .recent { margin-top: 2px; table-layout: fixed; width: 100%; font-size: 12px; }
+.tip .recent td { padding: 1px 10px 1px 0; border: 0; max-width: none; font-variant-numeric: tabular-nums; }
+.tip .recent td:nth-child(1) { width: 62px; color: var(--muted); }
+.tip .recent.dated td:nth-child(1) { width: 104px; }
+.tip .recent td:nth-child(2) { width: 30%; }
+.tip .recent td:nth-child(3) { width: 24%; }
+.tip .recent td:nth-child(4) { padding-right: 0; }
+/* narrow screens: each request takes two lines (time and IP, then host and path) */
+@media (max-width: 700px) {
+  .tip .recent, .tip .recent tbody { display: block; }
+  .tip .recent tr { display: flex; flex-wrap: wrap; padding: 2px 0; }
+  .tip .recent td, .tip .recent.dated td { width: auto; min-width: 0; }
+  .tip .recent td:nth-child(1) { flex: 0 0 auto; }
+  .tip .recent td:nth-child(2) { flex: 1 1 60%; padding-right: 0; }
+  .tip .recent td:nth-child(3) { flex: 0 1 auto; max-width: 55%; }
+  .tip .recent td:nth-child(4) { flex: 1 1 0; }
+}

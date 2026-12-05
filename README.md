@@ -5,7 +5,8 @@ view (last 30 minutes, live request feed) and history by hour, day, week and mon
 
 A world map shades each country by its requests in the selected period, and in
 the realtime view draws a ring where each new request comes from. Click a
-country to filter by it.
+country to filter by it. Hover a country to see its last 10 requests (time,
+IP, host and path).
 
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
