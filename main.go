@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version     = "1.2.1"
+	version     = "1.3.0"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	sniffPath   = "/d_sniff"
 	ingressPath = "/d_capture"
@@ -27,6 +27,7 @@ func logf(format string, a ...any) { fmt.Printf("[analytics] "+format+"\n", a...
 type App struct {
 	cfg           Config
 	geo           *GeoDB
+	city          *CityDB
 	store         *Store
 	pipe          *Pipeline
 	tail          *Tailer
@@ -42,7 +43,7 @@ func main() {
 		ID: pluginID, Name: "Traffic Analytics", Author: "nycoagung",
 		Description:  "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more.",
 		Type:         0,
-		VersionMajor: 1, VersionMinor: 2, VersionPatch: 1,
+		VersionMajor: 1, VersionMinor: 3, VersionPatch: 0,
 		DynamicCaptureSniff: sniffPath, DynamicCaptureIngress: ingressPath, UIPath: uiPath,
 	}
 	rt, err := handshake(spec)
@@ -62,8 +63,10 @@ func main() {
 		os.Exit(1)
 	}
 	app := &App{cfg: cfg, geo: &GeoDB{}, store: store, started: time.Now(), zoraxyVersion: rt.RuntimeConst.ZoraxyVersion}
-	app.geo.Load(dir) // about a second; done before the backfill so old lines get a country too
+	app.geo.Load(dir)         // about a second; done before the backfill so old lines get a country too
+	app.city = NewCityDB(dir) // opens a database already on disk, so backfilled lines get a city too
 	app.pipe = NewPipeline(cfg, app.geo, store)
+	app.pipe.city = app.city
 	app.tail = NewTailer(cfg, app.pipe.OnLogLine)
 
 	srv := &http.Server{
@@ -73,6 +76,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go app.loop(ctx)
+	if cfg.CityUpdate {
+		go app.city.Run(ctx)
+	}
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)

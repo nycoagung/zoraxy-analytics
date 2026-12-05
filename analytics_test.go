@@ -463,7 +463,9 @@ func TestParseWindow(t *testing.T) {
 		w, _ := parseWindow(r, now)
 		return w
 	}
-	ms := func(y int, mo time.Month, d, h, mi int) int64 { return time.Date(y, mo, d, h, mi, 0, 0, time.UTC).UnixMilli() }
+	ms := func(y int, mo time.Month, d, h, mi int) int64 {
+		return time.Date(y, mo, d, h, mi, 0, 0, time.UTC).UnixMilli()
+	}
 	if w := get("range=30m"); w.from != ms(2026, 12, 5, 15, 5) || w.to != now.UnixMilli()+1 || w.bucket != 60000 {
 		t.Fatalf("30m: %+v", w)
 	}

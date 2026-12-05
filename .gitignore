@@ -2,3 +2,6 @@ dist/
 data/
 config.json
 .claude/
+geo/*.mmdb
+geo/*.mmdb.tmp
+geo/city.json

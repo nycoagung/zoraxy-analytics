@@ -83,7 +83,7 @@ func parseWindow(r *http.Request, now time.Time) (window, string) {
 		step = hourMs // long windows start on the hour so hourly aggregates can be used
 	}
 	end := n - n%step + step // end of the current minute / hour
-	if rg.bucket == dayMs { // end of the viewer's current day
+	if rg.bucket == dayMs {  // end of the viewer's current day
 		end = (n+w.offset)/dayMs*dayMs + dayMs - w.offset
 	}
 	w.to = end - shift*rg.span
@@ -150,10 +150,16 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		n := top
-		if d == "cc" && n < 300 {
-			n = 300 // the map needs every country
+		if (d == "cc" || d == "city") && n < 300 {
+			n = 300 // the map needs every country, and the busiest cities
 		}
 		dm[d] = dimOut{len(m), topN(m, n)}
+	}
+	locs := map[string][2]float64{} // where the listed cities are
+	for _, c := range dm["city"].Top {
+		if l, ok := cityLocs.get(c.K); ok {
+			locs[c.K] = l
+		}
 	}
 	var series [][5]int64
 	first := (win.from+win.offset)/win.bucket*win.bucket - win.offset
@@ -173,7 +179,7 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		"range": name, "from": win.from, "to": win.to, "bucket": win.bucket, "now": n,
 		"total": res.Agg.Total, "out": res.Agg.Out, "bots": res.Agg.Bots,
 		"unique_ips": uniques(res.Agg.Dims["ip"]), "active_ips_5m": ips5, "req_last_min": req1,
-		"series": series, "dims": dm,
+		"series": series, "dims": dm, "city_loc": locs,
 	})
 }
 
@@ -223,16 +229,22 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="zoraxy-traffic-`+name+`.csv"`)
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"time", "host", "port", "client_ip", "country", "method", "path", "query", "status", "class",
+	cw.Write([]string{"time", "host", "port", "client_ip", "country", "city", "region", "latitude", "longitude", "method", "path", "query", "status", "class",
 		"device", "os", "client", "bot", "referrer", "referrer_path", "protocol", "scheme", "via", "peer", "source_port",
 		"cf_edge", "language", "source", "user_agent"})
 	rows := 0
 	a.store.Scan(win.from, win.to, parseFilter(r), func(e *Event) bool {
-		row := []string{time.UnixMilli(e.T).UTC().Format(time.RFC3339), e.Host, itoa0(e.Port), e.IP, e.CC, e.Method,
+		lat, lon := "", ""
+		if e.Lat != 0 || e.Lon != 0 {
+			lat, lon = strconv.FormatFloat(e.Lat, 'f', -1, 64), strconv.FormatFloat(e.Lon, 'f', -1, 64)
+		}
+		row := []string{time.UnixMilli(e.T).UTC().Format(time.RFC3339), e.Host, itoa0(e.Port), e.IP, e.CC, e.City, e.Reg, lat, lon, e.Method,
 			e.Path, e.Query, strconv.Itoa(e.Status), e.Class, e.Dev, e.OS, e.Br, e.Bot, e.Ref, e.RefP, e.Proto, e.Sch,
 			e.Via, e.Peer, itoa0(e.SPort), e.Edge, e.Lang, e.Src, e.UA}
 		for j := range row {
-			row[j] = csvSafe(row[j])
+			if j != 7 && j != 8 { // latitude and longitude are numbers we made; a leading minus is not a formula
+				row[j] = csvSafe(row[j])
+			}
 		}
 		rows++
 		return cw.Write(row) == nil && rows < 1000000
@@ -266,7 +278,8 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"version": version, "zoraxy": a.zoraxyVersion, "started": a.started.UnixMilli(), "now": time.Now().UnixMilli(),
 		"log": tail, "pipeline": a.pipe.Counters(), "store": a.store.Stats(),
 		"geo":    map[string]any{"ready": ready, "ranges": n, "source": src},
-		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs},
+		"city":   a.city.Status(),
+		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "city_update": a.cfg.CityUpdate},
 	})
 }
 

@@ -6,7 +6,9 @@ view (last 30 minutes, live request feed) and history by hour, day, week and mon
 A world map shades each country by its requests in the selected period, and in
 the realtime view draws a ring where each new request comes from. Click a
 country to filter by it. Hover a country to see its last 10 requests (time,
-IP, host and path).
+IP, city, host and path). With the city database (see below) each city gets a
+dot at its own position, new requests ring at the city, and there is a Cities
+breakdown.
 
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
@@ -80,6 +82,30 @@ the plugin after changing it.
 | `backfill` | true | Read existing log files on first start |
 | `trusted_proxies` | Cloudflare's ranges | Addresses whose forwarding headers are believed |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded |
+| `city_update` | true | Download the city database and check weekly for a newer one |
+
+## City database
+
+Cities and exact map positions come from a city-level IP database, which is
+too large to build in (about 135 MB on disk). The plugin fetches it itself:
+
+- On first start, and then once a week, it asks `registry.npmjs.org` for the
+  current `@ip-location-db/dbip-city-mmdb` package (DB-IP "IP to City Lite"
+  data, CC BY 4.0) and downloads it (about 65 MB) when it is newer. The
+  download is checked against the registry's SHA-512 before it is used.
+- This is the plugin's only outbound connection. No visitor data is sent;
+  every lookup is local.
+- The files are kept in `geo/` in the plugin folder (`city-ipv4.mmdb`,
+  `city-ipv6.mmdb`). Set `"city_update": false` to stop the downloads. Any
+  other `.mmdb` city database you put in `geo/` (DB-IP's own file,
+  GeoLite2-City) is read as well at the next start. To replace such a file
+  while the plugin runs, copy the new one beside it and `mv` it over the old
+  name; do not overwrite it in place.
+- A request gets a city when it is recorded. Requests recorded before the
+  database was loaded have none, and a city is left out when the city and
+  country databases disagree about the country.
+- The position is the database's point for the city (often a suburb or the
+  provider's location), not the visitor's address.
 
 ## Security notes
 
@@ -110,7 +136,7 @@ the plugin after changing it.
 - Stream (TCP/UDP) proxies are not HTTP requests and are not covered.
 
 Map outlines: Natural Earth (public domain), built into `ui/world.json` by
-`tools/build_world.py`. The location is the country only, not a city.
+`tools/build_world.py`.
 
 Country data: IP Geolocation by [DB-IP](https://db-ip.com) (CC BY 4.0), embedded.
 Newer `geoipv4.csv` / `geoipv6.csv` files placed in `geo/` in the plugin folder are used instead.

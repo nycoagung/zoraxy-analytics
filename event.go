@@ -3,21 +3,25 @@ package main
 // Event is one request seen by Zoraxy. JSON keys are short because one line
 // is stored per request.
 type Event struct {
-	Seq    uint64 `json:"-"`
-	T      int64  `json:"t"`             // unix milliseconds
-	Host   string `json:"h"`             // requested hostname (origin)
-	IP     string `json:"ip"`            // client address
-	CC     string `json:"cc,omitempty"`  // ISO country, "LAN" for private addresses
-	Method string `json:"m"`             //
-	Path   string `json:"p"`             //
-	Query  string `json:"q,omitempty"`   // sensitive values masked
-	Status int    `json:"s"`             // 0 = no access log line seen
-	Class  string `json:"c,omitempty"`   // Zoraxy router class (host, blacklist, ...)
-	UA     string `json:"ua,omitempty"`  //
-	Dev    string `json:"d,omitempty"`   // desktop, mobile, tablet, tv, bot, unknown
-	OS     string `json:"os,omitempty"`  //
-	Br     string `json:"br,omitempty"`  // browser or client software
-	Bot    string `json:"bot,omitempty"` // bot / tool name
+	Seq    uint64  `json:"-"`
+	T      int64   `json:"t"`             // unix milliseconds
+	Host   string  `json:"h"`             // requested hostname (origin)
+	IP     string  `json:"ip"`            // client address
+	CC     string  `json:"cc,omitempty"`  // ISO country, "LAN" for private addresses
+	City   string  `json:"ci,omitempty"`  // city, when a city database is loaded
+	Reg    string  `json:"rg,omitempty"`  // state / region of the city
+	Lat    float64 `json:"la,omitempty"`  // approximate position of the city
+	Lon    float64 `json:"lo,omitempty"`  //
+	Method string  `json:"m"`             //
+	Path   string  `json:"p"`             //
+	Query  string  `json:"q,omitempty"`   // sensitive values masked
+	Status int     `json:"s"`             // 0 = no access log line seen
+	Class  string  `json:"c,omitempty"`   // Zoraxy router class (host, blacklist, ...)
+	UA     string  `json:"ua,omitempty"`  //
+	Dev    string  `json:"d,omitempty"`   // desktop, mobile, tablet, tv, bot, unknown
+	OS     string  `json:"os,omitempty"`  //
+	Br     string  `json:"br,omitempty"`  // browser or client software
+	Bot    string  `json:"bot,omitempty"` // bot / tool name
 	// Fields below need the sniff hook (the plugin assigned to the host's tag).
 	Ref   string `json:"ref,omitempty"`   // referrer host
 	RefP  string `json:"refp,omitempty"`  // referrer path

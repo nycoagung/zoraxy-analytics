@@ -8,7 +8,7 @@ const OUTCOME_KEYS = ['served', 'client error', 'server error', 'blocked'];
 const RANGE_LABEL = { '30m': 'Last 30 minutes', '1h': 'Last hour', '24h': 'Day', '7d': 'Week', '30d': 'Month' };
 
 const CARDS = [
-  ['host', 'Hosts (origin)'], ['path', 'Requested paths'], ['cc', 'Countries'], ['ip', 'Client IPs'],
+  ['host', 'Hosts (origin)'], ['path', 'Requested paths'], ['cc', 'Countries'], ['city', 'Cities'], ['ip', 'Client IPs'],
   ['ref', 'Referrers'], ['dev', 'Devices'], ['br', 'Browsers and clients'], ['os', 'Operating systems'],
   ['status', 'Status codes'], ['outcome', 'Outcome'], ['class', 'Zoraxy rule'], ['method', 'Methods'],
   ['bot', 'Bots and tools'], ['port', 'Destination ports'], ['proto', 'Protocol'], ['sch', 'Scheme'],
@@ -64,6 +64,10 @@ function label(dim, k) {
   if (k === '(other)') return '(other)';
   switch (dim) {
     case 'cc': return countryName(k);
+    case 'city': { // "Sydney, New South Wales, AU"
+      const i = k.lastIndexOf(', ');
+      return i > 0 && /^[A-Z]{2}$/.test(k.slice(i + 2)) ? flag(k.slice(i + 2)) + k.slice(0, i) : k;
+    }
     case 'status': return STATUS_TEXT[k] ? k + ' ' + STATUS_TEXT[k] : k;
     case 'dev': return k.charAt(0).toUpperCase() + k.slice(1);
     case 'outcome': return OUTCOMES[OUTCOME_KEYS.indexOf(k)] || k;
@@ -134,7 +138,7 @@ function changed() {
   renderControls();
   state.gen++; // answers to earlier requests are now stale and get dropped
   state.seq = 0;
-  if (mapHover.cc) { stopMapLoad(); mapHover.events = null; } // the open popup's list is for the old view
+  if (mapHover.key) { stopMapLoad(); mapHover.events = null; } // the open popup's list is for the old view
   $('feed').tBodies[0].replaceChildren();
   refresh();
   loadFeed();
@@ -258,7 +262,7 @@ function renderLegend() {
   $('legend').replaceChildren(...OUTCOMES.map((n, k) => el('span', null, el('i', { class: 'c' + k }), n)));
 }
 
-// ---------- world map: shading by country, a ring for each new request ----------
+// ---------- world map: shading by country, a dot per city, a ring for each new request ----------
 let world = null;
 // Country codes are used as keys, so these maps have no prototype: a code such
 // as "constructor" then cannot match anything by accident.
@@ -274,11 +278,11 @@ async function loadWorld() {
     for (const [cc, p] of Object.entries(w.p)) mapEls[cc] = frag.appendChild(svg('circle', { class: 'dot', cx: p[0], cy: p[1], r: 2.6 }));
     for (const cc of Object.keys(mapEls)) {
       const node = mapEls[cc];
-      node.addEventListener('mousemove', (ev) => showMapTip(ev, cc));
+      node.addEventListener('mousemove', (ev) => showMapTip(ev, 'cc', cc));
       node.addEventListener('mouseleave', hideMapTip);
       node.addEventListener('click', () => { if (mapCounts[cc]) setFilter('cc', cc); });
     }
-    frag.append(svg('g', { id: 'pulses' }));
+    frag.append(svg('g', { id: 'cities' }), svg('g', { id: 'pulses' }));
     const m = $('map');
     m.setAttribute('viewBox', `0 0 ${w.w} ${w.h}`);
     m.replaceChildren(frag);
@@ -314,7 +318,8 @@ function renderMap(d) {
   }
   // draw the selected country last so its outline is not covered by neighbours
   const sel = onMap(state.filters.cc) ? mapEls[state.filters.cc] : null;
-  if (sel) $('map').insertBefore(sel, document.getElementById('pulses'));
+  if (sel) $('map').insertBefore(sel, document.getElementById('cities'));
+  try { renderCities(d); } catch (e) { /* the shading still stands without the dots */ }
   const lg = [el('span', null, el('i', { class: 'lg none' }), '0')];
   if (mapMax > 0) {
     let prev = 0;
@@ -329,13 +334,56 @@ function renderMap(d) {
       prev = hi;
     }
   }
+  if (cityEls.size) lg.push(el('span', null, el('i', { class: 'lg city' }), 'city'));
   if (isLive()) lg.push(el('span', null, el('i', { class: 'lg ring' }), 'request just now'));
   $('mapLegend').replaceChildren(...lg);
   $('mapTitle').textContent = isLive() ? 'Live traffic by country' : 'Traffic by country';
   $('mapNote').textContent = off.length ? 'Not on the map: ' + off.join(' \u00b7 ') : '';
   refreshMapTip();
 }
-// Hovering a country shows its totals at once, then its last 10 requests (IP,
+// Cities: one dot each, where the city database places it, sized by requests.
+// Dots are kept across redraws (not rebuilt), so one under the mouse stays put.
+const cityEls = new Map(); // city key -> its dot
+let cityCounts = Object.create(null);
+const MAP_TOP = 84, MAP_BOTTOM = -58; // the latitudes world.json covers (tools/build_world.py)
+function project(lat, lon) {
+  if (!(lat <= MAP_TOP && lat >= MAP_BOTTOM && lon >= -180 && lon <= 180)) return null;
+  return [((lon + 180) / 360) * world.w, ((MAP_TOP - lat) / (MAP_TOP - MAP_BOTTOM)) * world.h];
+}
+function renderCities(d) {
+  const g = document.getElementById('cities');
+  if (!g) return;
+  cityCounts = Object.create(null);
+  const loc = d.city_loc || {};
+  const top = ((d.dims.city && d.dims.city.top) || []).filter((r) => r.k !== '(other)' && Object.hasOwn(loc, r.k)).slice(0, 200);
+  const max = top.length ? top[0].n : 1;
+  const keep = new Set();
+  for (const r of top) {
+    const xy = project(loc[r.k][0], loc[r.k][1]);
+    if (!xy) continue;
+    cityCounts[r.k] = r.n;
+    keep.add(r.k);
+    let n = cityEls.get(r.k);
+    if (!n) {
+      n = svg('circle', { class: 'city' });
+      n.addEventListener('mousemove', (ev) => showMapTip(ev, 'city', r.k));
+      n.addEventListener('mouseleave', hideMapTip);
+      n.addEventListener('click', () => setFilter('city', r.k));
+      cityEls.set(r.k, n);
+      g.append(n);
+    }
+    const attrs = { cx: xy[0].toFixed(1), cy: xy[1].toFixed(1), r: (1.8 + (max > 1 ? (3.2 * Math.log(r.n)) / Math.log(max) : 3.2)).toFixed(1),
+      class: 'city' + (state.filters.city === r.k ? ' sel' : '') };
+    for (const [k, v] of Object.entries(attrs)) if (n.getAttribute(k) !== v) n.setAttribute(k, v);
+  }
+  for (const [k, n] of cityEls) {
+    if (keep.has(k)) continue;
+    n.remove();
+    cityEls.delete(k);
+    if (mapHover.dim === 'city' && mapHover.key === k) hideMapTip();
+  }
+}
+// Hovering a country or a city shows its totals at once, then its last 10 requests (IP,
 // host, path) for the current period and filters. The list is fetched after a
 // short pause, so sweeping the mouse across the map does not fire a request
 // per country; only one such request runs at a time, and answers are kept for
@@ -343,7 +391,7 @@ function renderMap(d) {
 const MAP_RECENT = 10;
 const mapRecent = new Map(); // query -> { at, events }
 // events: null = not loaded yet, false = failed, otherwise the list on show
-const mapHover = { cc: null, x: 0, y: 0, timer: 0, ctl: null, events: null };
+const mapHover = { dim: 'cc', key: null, x: 0, y: 0, timer: 0, ctl: null, events: null };
 function stopMapLoad() {
   clearTimeout(mapHover.timer);
   if (mapHover.ctl) mapHover.ctl.abort();
@@ -351,7 +399,7 @@ function stopMapLoad() {
 }
 function hideMapTip() {
   stopMapLoad();
-  mapHover.cc = null;
+  mapHover.key = null;
   mapHover.events = null;
   $('mapTip').hidden = true;
 }
@@ -372,13 +420,14 @@ function placeMapTip() {
   tip.style.left = Math.max(0, x) + 'px';
   tip.style.top = Math.max(0, y) + 'px';
 }
+const hoverCount = () => (mapHover.dim === 'city' ? cityCounts[mapHover.key] : mapCounts[mapHover.key]) || 0;
 function drawMapTip() {
-  const cc = mapHover.cc;
-  if (!cc) return;
+  const { dim, key } = mapHover;
+  if (!key) return;
   const tip = $('mapTip');
   const recent = mapHover.events;
-  const n = mapCounts[cc] || 0;
-  const kids = [el('div', { class: 't', text: countryName(cc) }),
+  const n = hoverCount();
+  const kids = [el('div', { class: 't', text: label(dim, key) }),
     el('div', { class: 'r' }, el('span', { text: 'Requests' }), el('span', { text: nf.format(n) })),
     el('div', { class: 'r' }, el('span', { text: 'Share' }), el('span', { text: pct(n, mapTotal) }))];
   const dated = !isLive();
@@ -391,6 +440,7 @@ function drawMapTip() {
       const rows = recent.map((e) => el('tr', null,
         el('td', { text: (dated ? new Date(e.t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' : '') + new Date(e.t).toLocaleTimeString(undefined, { hour12: false }) }),
         el('td', { text: e.ip }),
+        el('td', { text: e.ci || '' }),
         el('td', { text: e.h + (e.port ? ':' + e.port : '') }),
         el('td', { text: e.p + (e.q ? '?' + e.q : '') })));
       kids.push(el('table', { class: 'recent' + (dated ? ' dated' : '') }, el('tbody', null, ...rows)));
@@ -404,11 +454,11 @@ function drawMapTip() {
 // Loads the list for the hovered country. The list already on show stays up
 // while a newer one is fetched.
 function loadMapTip() {
-  const cc = mapHover.cc;
+  const { dim, key: what } = mapHover;
   stopMapLoad();
-  if (!cc || !mapCounts[cc]) return;
+  if (!what || !hoverCount()) return;
   const live = isLive();
-  const key = query({ 'f.cc': cc, limit: MAP_RECENT });
+  const key = query({ ['f.' + dim]: what, limit: MAP_RECENT });
   const hit = mapRecent.get(key);
   if (hit && Date.now() - hit.at < (live ? 4000 : 60000)) { mapHover.events = hit.events; drawMapTip(); return; }
   mapHover.timer = setTimeout(async () => {
@@ -425,31 +475,41 @@ function loadMapTip() {
       if (mapRecent.size > 50) mapRecent.clear();
       mapRecent.set(key, { at: Date.now(), events });
     }
-    if (mapHover.cc === cc) { mapHover.events = events; drawMapTip(); }
+    if (mapHover.dim === dim && mapHover.key === what) { mapHover.events = events; drawMapTip(); }
   }, live ? 150 : 400);
 }
-function showMapTip(ev, cc) {
+function showMapTip(ev, dim, key) {
   mapHover.x = ev.clientX;
   mapHover.y = ev.clientY;
-  if (mapHover.cc === cc) { placeMapTip(); return; }
-  mapHover.cc = cc;
+  if (mapHover.dim === dim && mapHover.key === key) { placeMapTip(); return; }
+  mapHover.dim = dim;
+  mapHover.key = key;
   mapHover.events = null;
   drawMapTip();
   loadMapTip();
 }
 // The map was redrawn with new numbers: bring an open popup up to date.
 function refreshMapTip() {
-  if (!mapHover.cc) return;
+  if (!mapHover.key) return;
   drawMapTip();
   if (!mapHover.ctl) loadMapTip();
 }
-function pulse(cc) {
+function pulse(e) {
   const g = document.getElementById('pulses');
-  if (!world || !g || document.hidden || g.childElementCount > 90 || !onMap(cc)) return;
-  const c = Object.hasOwn(world.c, cc) ? [world.c[cc].x, world.c[cc].y] : world.p[cc];
-  if (!c) return;
-  // a little scatter so several requests from one country stay visible
-  const x = c[0] + (Math.random() - 0.5) * 6, y = c[1] + (Math.random() - 0.5) * 6;
+  if (!world || !g || document.hidden || g.childElementCount > 90) return;
+  let x, y;
+  const at = e.la || e.lo ? project(e.la || 0, e.lo || 0) : null;
+  if (at) [x, y] = at; // the city itself
+  else {
+    const cc = e.cc;
+    if (!onMap(cc)) return;
+    const c = Object.hasOwn(world.c, cc) ? [world.c[cc].x, world.c[cc].y] : world.p[cc];
+    if (!c) return;
+    // no city known: the middle of the country, with a little scatter so
+    // several requests stay visible
+    x = c[0] + (Math.random() - 0.5) * 6;
+    y = c[1] + (Math.random() - 0.5) * 6;
+  }
   for (const [cls, r] of [['pulse halo', 5], ['pulse', 5], ['pulse core', 2]]) {
     const n = svg('circle', { class: cls, cx: x.toFixed(1), cy: y.toFixed(1), r });
     n.addEventListener('animationend', () => n.remove());
@@ -516,7 +576,7 @@ const blocked = (c) => BLOCKED.includes(c.startsWith('plugin-deny') ? 'plugin-de
 function eventRow(e, fresh) {
   const cells = [
     new Date(e.t).toLocaleTimeString(undefined, { hour12: false }) + (isLive() ? '' : ' ' + new Date(e.t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })),
-    countryName(e.cc), e.ip, e.h + (e.port ? ':' + e.port : ''), e.m, e.p + (e.q ? '?' + e.q : ''), null,
+    countryName(e.cc) + (e.ci ? ' \u00b7 ' + e.ci : ''), e.ip, e.h + (e.port ? ':' + e.port : ''), e.m, e.p + (e.q ? '?' + e.q : ''), null,
     e.d || '', e.bot || e.br || '', e.ref || '', e.c || '',
   ];
   const tr = el('tr', { class: 'ev' + (fresh ? ' new' : '') });
@@ -550,6 +610,7 @@ function toggleDetail(tr, e) {
   add('Zoraxy rule', e.c, 'class');
   add('Client IP', e.ip, 'ip');
   add('Country', countryName(e.cc), e.cc ? 'cc' : null, e.cc);
+  if (e.ci) add('City', e.ci + (e.rg ? ', ' + e.rg : ''), 'city', e.ci + ', ' + (e.rg ? e.rg + ', ' : '') + e.cc);
   add('Arrived via', e.via, 'via');
   add('Connected from', e.peer ? e.peer + (e.sport ? ' port ' + e.sport : '') : (e.sport ? 'source port ' + e.sport : ''));
   add('Cloudflare edge', e.edge, 'edge');
@@ -581,7 +642,7 @@ async function loadFeed() {
       // Rings are for requests from the last few seconds only (by the server's
       // clock), newest first, so a backlog after Resume is not shown as "just now".
       if (!first) for (let i = d.events.length - 1; i >= 0; i--) {
-        if (d.now - d.events[i].t < 8000) pulse(d.events[i].cc);
+        if (d.now - d.events[i].t < 8000) pulse(d.events[i]);
       }
       while (body.rows.length > 400) body.deleteRow(-1);
     } else {
@@ -612,11 +673,16 @@ async function loadStatus() {
       nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs) + ' requests seen with headers',
       s.store.days + ' days stored (' + bytes(s.store.bytes) + '), kept ' + s.config.retention_days + ' days'];
     if (!s.geo.ready) parts.push('country database still loading');
+    const c = s.city || {};
+    if (c.loaded) parts.push('city database' + (c.built ? ' of ' + new Date(c.built).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : ''));
     $('status').textContent = parts.join(' · ');
     const notes = [];
     if (!s.log.found) notes.push('The Zoraxy access log was not found in ' + s.log.dir + (s.log.error ? ' (' + s.log.error + ')' : '') + '. Set "log_dir" in config.json in the plugin folder, then restart the plugin.');
     if (s.log.catching_up) notes.push('Reading older log files. History is still filling in.');
     if (s.store.last_error) notes.push('Storage error: ' + s.store.last_error);
+    if (!c.loaded && c.downloading) notes.push('Downloading the city database (about 65 MB). Cities and exact map positions appear for requests recorded after it has loaded.');
+    else if (!c.loaded && c.error) notes.push('The city database could not be downloaded (' + c.error + '). The plugin tries again by itself; until then there are no cities and map points sit in the middle of the country.');
+    else if (!c.loaded && s.config.city_update === false) notes.push('No city database: downloads are switched off ("city_update" in config.json) and there is no .mmdb file in the plugin\'s geo folder.');
     if (s.log.found && p.sniffs === 0) notes.push('Only the access log is being read. To also get referrer, protocol, ports, language and the real visitor IP behind Cloudflare, add a tag to your HTTP proxy rules and assign this plugin to that tag (Plugins → Traffic Analytics).');
     else if (p.hidden_client > 0 && p.joined === 0) notes.push('Some requests show the proxy address instead of the visitor. Assign this plugin to the tag of those hosts to see the real client IP.');
     const n = $('notice');

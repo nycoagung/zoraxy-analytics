@@ -32,7 +32,7 @@ const (
 var dims = map[string]int{
 	"host": 300, "path": 1000, "ip": 5000, "cc": 300, "status": 100, "class": 60, "method": 30,
 	"dev": 10, "os": 30, "br": 100, "bot": 100, "ref": 500, "proto": 10, "port": 60, "via": 10,
-	"edge": 150, "lang": 60, "sch": 5, "src": 5, "outcome": 4,
+	"edge": 150, "lang": 60, "sch": 5, "src": 5, "outcome": 4, "city": 3000,
 }
 
 const (
@@ -54,6 +54,8 @@ func dimRaw(e *Event, d string) string {
 		return e.IP
 	case "cc":
 		return e.CC
+	case "city":
+		return cityKey(e)
 	case "status":
 		return strconv.Itoa(e.Status)
 	case "class":
@@ -93,6 +95,52 @@ func dimRaw(e *Event, d string) string {
 	return ""
 }
 
+// cityKey names a city across countries: "Sydney, New South Wales, AU".
+func cityKey(e *Event) string {
+	if e.City == "" {
+		return ""
+	}
+	if e.Reg == "" {
+		return e.City + ", " + e.CC
+	}
+	return e.City + ", " + e.Reg + ", " + e.CC
+}
+
+// cityLocs remembers where each city is, for the map. The database gives
+// slightly different coordinates for different address ranges of one city;
+// the first one seen is kept. Bounded like the aggregates.
+var cityLocs = &cityLocTable{m: map[string][2]float64{}}
+
+type cityLocTable struct {
+	mu sync.RWMutex
+	m  map[string][2]float64
+}
+
+func (t *cityLocTable) note(e *Event) {
+	if e.City == "" || (e.Lat == 0 && e.Lon == 0) {
+		return
+	}
+	k := clip(cityKey(e), maxKey)
+	t.mu.RLock()
+	_, ok := t.m[k]
+	t.mu.RUnlock()
+	if ok {
+		return
+	}
+	t.mu.Lock()
+	if len(t.m) < 20000 {
+		t.m[k] = [2]float64{e.Lat, e.Lon}
+	}
+	t.mu.Unlock()
+}
+
+func (t *cityLocTable) get(k string) ([2]float64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	v, ok := t.m[k]
+	return v, ok
+}
+
 type Agg struct {
 	Total int
 	Out   [4]int
@@ -117,6 +165,7 @@ func (a *Agg) bump(d, v string, n int) {
 }
 
 func (a *Agg) Add(e *Event) {
+	cityLocs.note(e)
 	a.Total++
 	a.Out[e.Outcome()]++
 	if e.Dev == "bot" {
@@ -181,8 +230,8 @@ type Store struct {
 	file    *os.File
 	w       *bufio.Writer
 	fileDay string
-	hours   map[int64]*Agg  // hour start (ms) -> aggregate
-	loaded  map[string]bool // UTC day -> hours built from its file
+	hours   map[int64]*Agg      // hour start (ms) -> aggregate
+	loaded  map[string]bool     // UTC day -> hours built from its file
 	loading map[string]*[]Event // day being built -> events that arrived meanwhile
 	loadMu  sync.Mutex          // one day is built at a time
 	Written uint64

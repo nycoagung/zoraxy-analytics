@@ -113,6 +113,7 @@ func decodeSniff(body []byte) (*sniffed, error) {
 type Pipeline struct {
 	cfg     Config
 	geo     *GeoDB
+	city    *CityDB // nil-safe; set by main once the pipeline exists
 	store   *Store
 	trusted []netip.Prefix
 	cf      []netip.Prefix // Cloudflare's own ranges: only these may set CF-* headers
@@ -266,8 +267,15 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 		p.mu.Unlock()
 		return
 	}
-	if e.CC == "" && !strings.HasPrefix(e.Via, "proxy (") {
-		e.CC = p.geo.Country(e.IP)
+	if !strings.HasPrefix(e.Via, "proxy (") {
+		if e.CC == "" {
+			e.CC = p.geo.Country(e.IP)
+		}
+		// The city is kept only when both databases agree on the country, so a
+		// city never appears under another country's flag.
+		if loc, ok := p.city.Lookup(e.IP); ok && e.CC != "" && loc.CC == e.CC {
+			e.City, e.Reg, e.Lat, e.Lon = loc.City, loc.Region, loc.Lat, loc.Lon
+		}
 	}
 	u := parseUA(e.UA)
 	e.Dev, e.OS, e.Br, e.Bot = u.Dev, u.OS, u.Br, u.Bot
