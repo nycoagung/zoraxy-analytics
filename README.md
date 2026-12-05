@@ -3,6 +3,10 @@
 A Zoraxy plugin that shows every request reaching the reverse proxy: a realtime
 view (last 30 minutes, live request feed) and history by hour, day, week and month.
 
+A world map shades each country by its requests in the selected period, and in
+the realtime view draws a ring where each new request comes from. Click a
+country to filter by it.
+
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
 rate limit, ...), user agent, device, OS, browser, bot or tool name. With the
@@ -103,6 +107,9 @@ the plugin after changing it.
 - Aggregates keep at most a fixed number of distinct values per hour (for
   example 1,000 paths, 5,000 IPs); the rest are counted as "(other)".
 - Stream (TCP/UDP) proxies are not HTTP requests and are not covered.
+
+Map outlines: Natural Earth (public domain), built into `ui/world.json` by
+`tools/build_world.py`. The location is the country only, not a city.
 
 Country data: IP Geolocation by [DB-IP](https://db-ip.com) (CC BY 4.0), embedded.
 Newer `geoipv4.csv` / `geoipv6.csv` files placed in `geo/` in the plugin folder are used instead.

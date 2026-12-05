@@ -149,7 +149,11 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		if only != "" && d != only {
 			continue
 		}
-		dm[d] = dimOut{len(m), topN(m, top)}
+		n := top
+		if d == "cc" && n < 300 {
+			n = 300 // the map needs every country
+		}
+		dm[d] = dimOut{len(m), topN(m, n)}
 	}
 	var series [][5]int64
 	first := (win.from+win.offset)/win.bucket*win.bucket - win.offset
@@ -180,7 +184,7 @@ func (a *App) handleLive(w http.ResponseWriter, r *http.Request) {
 		limit = 60
 	}
 	ev, seq := a.store.Since(since, limit, parseFilter(r))
-	writeJSON(w, map[string]any{"seq": seq, "events": wire(ev)})
+	writeJSON(w, map[string]any{"seq": seq, "now": time.Now().UnixMilli(), "events": wire(ev)})
 }
 
 func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {

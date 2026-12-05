@@ -4,6 +4,7 @@
   --hover: #f0f2f5; --barfill: #e3eefc; --accent: #257de0;
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
   --good: #0aac23; --crit: #dc3c3d;
+  --m0: #6aabf1; --m1: #338ced; --m2: #2370cd; --m3: #1757ac; --m4: #0e3d7e; --land: #eef0f3; --pulse: #f47230;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -11,6 +12,7 @@
     --bg: #111111; --surface: #191919; --line: #2e2e2e; --text: #efefef; --muted: #9c9c9c;
     --hover: #232323; --barfill: #1d3350; --accent: #338ced;
     --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --m0: #1b64be; --m1: #257de0; --m2: #519ced; --m3: #84b9f3; --m4: #cce3fd; --land: #242424; --pulse: #f18a59;
   }
 }
 * { box-sizing: border-box; }
@@ -73,6 +75,26 @@ input[type=search] { border: 1px solid var(--line); background: var(--surface); 
 .tip .r { display: flex; justify-content: space-between; gap: 16px; }
 .tip .r span:first-child { display: inline-flex; align-items: center; gap: 6px; }
 .tip i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+#map { width: 100%; height: auto; max-height: 480px; display: block; }
+#map .dot:not(.has) { display: none; }
+@media (max-width: 700px) { #map .dot { r: 5px; } }
+#map .land { fill: var(--land); stroke: var(--surface); stroke-width: 0.5; }
+/* countries with traffic also get an outline, so the map does not rely on fill colour alone */
+#map .has { cursor: pointer; stroke: var(--text); stroke-opacity: 0.6; stroke-width: 0.6; }
+#map .land:hover, #map .dot:hover { stroke: var(--text); stroke-width: 1; }
+#map .dot { fill: var(--land); stroke: var(--surface); stroke-width: 0.5; }
+#map .sel { stroke: var(--text); stroke-opacity: 1; stroke-width: 1.5; }
+#map .b0, .lg.b0 { fill: var(--m0); background: var(--m0); } #map .b1, .lg.b1 { fill: var(--m1); background: var(--m1); }
+#map .b2, .lg.b2 { fill: var(--m2); background: var(--m2); } #map .b3, .lg.b3 { fill: var(--m3); background: var(--m3); }
+#map .b4, .lg.b4 { fill: var(--m4); background: var(--m4); }
+.lg.none { background: var(--land); } .lg.ring { background: none; border: 2px solid var(--pulse); border-radius: 50%; }
+#map .pulse { fill: none; stroke: var(--pulse); stroke-width: 1.5; pointer-events: none;
+  transform-box: fill-box; transform-origin: center; animation: pulse 1.8s ease-out forwards; }
+#map .pulse.halo { stroke: var(--surface); stroke-width: 4; } /* keeps the ring visible on any shade */
+#map .pulse.core { fill: var(--pulse); stroke: var(--surface); stroke-width: 1; animation-name: pulsecore; }
+@keyframes pulse { from { transform: scale(0.3); opacity: 1; } to { transform: scale(3.2); opacity: 0; } }
+@keyframes pulsecore { from { opacity: 1; } to { opacity: 0; } }
+.mapnote { color: var(--muted); font-size: 12px; margin-top: 6px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-bottom: 12px; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
 .card header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; gap: 8px; }
@@ -108,4 +130,4 @@ tr.detail td { white-space: normal; max-width: none; background: var(--hover); }
 .dl dd { margin: 0; overflow-wrap: anywhere; }
 .dl button { border: 0; background: none; color: var(--accent); cursor: pointer; font: inherit; padding: 0 0 0 8px; }
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; }
-@media (prefers-reduced-motion: reduce) { tr.new td { animation: none; } }
+@media (prefers-reduced-motion: reduce) { tr.new td { animation: none; } #map .pulse { animation-name: pulsecore; } }

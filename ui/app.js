@@ -250,6 +250,110 @@ function renderLegend() {
   $('legend').replaceChildren(...OUTCOMES.map((n, k) => el('span', null, el('i', { class: 'c' + k }), n)));
 }
 
+// ---------- world map: shading by country, a ring for each new request ----------
+let world = null;
+// Country codes are used as keys, so these maps have no prototype: a code such
+// as "constructor" then cannot match anything by accident.
+const mapEls = Object.create(null); // country code -> its shape or marker
+async function loadWorld() {
+  try {
+    const r = await fetch('world.json', { credentials: 'same-origin' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const w = await r.json();
+    const frag = document.createDocumentFragment();
+    for (const d of w.o) frag.append(svg('path', { class: 'land', d }));
+    for (const [cc, c] of Object.entries(w.c)) mapEls[cc] = frag.appendChild(svg('path', { class: 'land', d: c.d }));
+    for (const [cc, p] of Object.entries(w.p)) mapEls[cc] = frag.appendChild(svg('circle', { class: 'dot', cx: p[0], cy: p[1], r: 2.6 }));
+    for (const cc of Object.keys(mapEls)) {
+      const node = mapEls[cc];
+      node.addEventListener('mousemove', (ev) => showMapTip(ev, cc));
+      node.addEventListener('mouseleave', () => { $('mapTip').hidden = true; });
+      node.addEventListener('click', () => { if (mapCounts[cc]) setFilter('cc', cc); });
+    }
+    frag.append(svg('g', { id: 'pulses' }));
+    const m = $('map');
+    m.setAttribute('viewBox', `0 0 ${w.w} ${w.h}`);
+    m.replaceChildren(frag);
+    world = w; // only once the map is complete
+  } catch (e) {
+    $('mapPanel').hidden = true; // the Countries card still has the numbers
+    return;
+  }
+  if (lastSummary) renderMap(lastSummary);
+}
+let mapCounts = Object.create(null);
+let mapTotal = 0;
+let mapMax = 0;
+// Five shades on a log scale, because a few countries usually dominate. The
+// busiest country always gets the strongest shade.
+const mapBin = (n) => (mapMax <= 1 ? 4 : Math.min(4, Math.floor((5 * Math.log(n)) / Math.log(mapMax))));
+const onMap = (cc) => typeof cc === 'string' && cc in mapEls;
+function renderMap(d) {
+  if (!world) return;
+  mapCounts = Object.create(null);
+  mapTotal = d.total;
+  mapMax = 0;
+  const off = [];
+  for (const r of d.dims.cc.top) {
+    if (onMap(r.k)) { mapCounts[r.k] = r.n; mapMax = Math.max(mapMax, r.n); } else off.push(label('cc', r.k) + ' ' + nf.format(r.n));
+  }
+  for (const cc of Object.keys(mapEls)) {
+    const node = mapEls[cc];
+    const n = mapCounts[cc] || 0;
+    const base = node.tagName === 'circle' ? 'dot' : 'land';
+    const cls = base + (n ? ' has b' + mapBin(n) : '') + (state.filters.cc === cc ? ' sel' : '');
+    if (node.getAttribute('class') !== cls) node.setAttribute('class', cls);
+  }
+  // draw the selected country last so its outline is not covered by neighbours
+  const sel = onMap(state.filters.cc) ? mapEls[state.filters.cc] : null;
+  if (sel) $('map').insertBefore(sel, document.getElementById('pulses'));
+  const lg = [el('span', null, el('i', { class: 'lg none' }), '0')];
+  if (mapMax > 0) {
+    let prev = 0;
+    for (let i = 0; i < 5; i++) {
+      // largest count that still falls in shade i
+      let hi = Math.min(mapMax, Math.max(prev + 1, Math.ceil(Math.pow(mapMax, (i + 1) / 5))));
+      while (hi > prev && mapBin(hi) > i) hi--;
+      while (hi < mapMax && mapBin(hi + 1) <= i) hi++;
+      if (i === 4) hi = mapMax;
+      if (hi <= prev) continue;
+      lg.push(el('span', null, el('i', { class: 'lg b' + i }), prev + 1 === hi ? nf.format(hi) : nf.format(prev + 1) + '\u2013' + nf.format(hi)));
+      prev = hi;
+    }
+  }
+  if (isLive()) lg.push(el('span', null, el('i', { class: 'lg ring' }), 'request just now'));
+  $('mapLegend').replaceChildren(...lg);
+  $('mapTitle').textContent = isLive() ? 'Live traffic by country' : 'Traffic by country';
+  $('mapNote').textContent = off.length ? 'Not on the map: ' + off.join(' \u00b7 ') : '';
+}
+function showMapTip(ev, cc) {
+  const tip = $('mapTip');
+  const n = mapCounts[cc] || 0;
+  tip.replaceChildren(el('div', { class: 't', text: countryName(cc) }),
+    el('div', { class: 'r' }, el('span', { text: 'Requests' }), el('span', { text: nf.format(n) })),
+    el('div', { class: 'r' }, el('span', { text: 'Share' }), el('span', { text: pct(n, mapTotal) })));
+  tip.hidden = false;
+  const box = $('map').getBoundingClientRect();
+  let x = ev.clientX - box.left + 14;
+  if (x + tip.offsetWidth > box.width) x = ev.clientX - box.left - tip.offsetWidth - 14;
+  tip.style.left = Math.max(0, x) + 'px';
+  tip.style.top = Math.max(0, ev.clientY - box.top - 20) + 'px';
+}
+function pulse(cc) {
+  const g = document.getElementById('pulses');
+  if (!world || !g || document.hidden || g.childElementCount > 90 || !onMap(cc)) return;
+  const c = Object.hasOwn(world.c, cc) ? [world.c[cc].x, world.c[cc].y] : world.p[cc];
+  if (!c) return;
+  // a little scatter so several requests from one country stay visible
+  const x = c[0] + (Math.random() - 0.5) * 6, y = c[1] + (Math.random() - 0.5) * 6;
+  for (const [cls, r] of [['pulse halo', 5], ['pulse', 5], ['pulse core', 2]]) {
+    const n = svg('circle', { class: cls, cx: x.toFixed(1), cy: y.toFixed(1), r });
+    n.addEventListener('animationend', () => n.remove());
+    setTimeout(() => n.remove(), 2500); // in case the animation never runs
+    g.append(n);
+  }
+}
+
 // ---------- breakdown cards ----------
 function renderCards(d) {
   const wrap = $('cards');
@@ -264,8 +368,9 @@ function renderCards(d) {
     card.querySelector('small').textContent = data.distinct ? nf.format(data.distinct) + (data.distinct === 1 ? ' value' : ' values') : '';
     const rows = card.querySelector('.rows');
     rows.classList.toggle('scroll', !!state.expanded[dim]);
-    const max = data.top.length ? data.top[0].n : 1;
-    const kids = data.top.map((r) => {
+    const list = state.expanded[dim] ? data.top : data.top.slice(0, 10);
+    const max = list.length ? list[0].n : 1;
+    const kids = list.map((r) => {
       const fill = el('span', { class: 'fill' });
       fill.style.width = (100 * r.n / max).toFixed(1) + '%';
       const text = label(dim, r.k);
@@ -369,6 +474,11 @@ async function loadFeed() {
       if (d.seq < state.seq) body.replaceChildren(); // the plugin restarted
       state.seq = d.seq;
       for (const e of d.events) body.prepend(eventRow(e, !first));
+      // Rings are for requests from the last few seconds only (by the server's
+      // clock), newest first, so a backlog after Resume is not shown as "just now".
+      if (!first) for (let i = d.events.length - 1; i >= 0; i--) {
+        if (d.now - d.events[i].t < 8000) pulse(d.events[i].cc);
+      }
       while (body.rows.length > 400) body.deleteRow(-1);
     } else {
       const d = await api('events', { limit: 300 });
@@ -427,6 +537,7 @@ async function refresh() {
     renderTiles(d);
     renderChart(d);
     renderCards(d);
+    try { renderMap(d); } catch (e) { /* a map problem must not stop the rest of the page */ }
     $('live').className = 'live on';
     $('liveText').textContent = state.shift ? 'history' : 'live';
   } catch (e) {
@@ -470,7 +581,7 @@ function init() {
     });
   }
   window.addEventListener('resize', () => { if (lastSummary) renderChart(lastSummary); });
-  refresh(); loadFeed(); loadStatus();
+  refresh(); loadFeed(); loadStatus(); loadWorld();
   setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, 2000);
   setInterval(() => {
     if (document.hidden || state.shift) return;
