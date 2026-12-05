@@ -8,7 +8,8 @@ the realtime view draws a ring where each new request comes from. Click a
 country to filter by it. Hover a country to see its last 10 requests (time,
 IP, city, host and path). With the city database (see below) each city gets a
 dot at its own position, new requests ring at the city, and there is a Cities
-breakdown.
+breakdown. Zoom the map with the buttons, Ctrl/Cmd + scroll or a pinch, and
+drag to move it.
 
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,

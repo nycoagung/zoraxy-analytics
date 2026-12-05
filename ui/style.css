@@ -161,3 +161,14 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12
 #map .city { fill: var(--pulse); fill-opacity: 0.85; stroke: var(--surface); stroke-width: 0.6; cursor: pointer; }
 #map .city:hover, #map .city.sel { fill-opacity: 1; stroke: var(--text); stroke-width: 1; }
 .lg.city { background: var(--pulse); border-radius: 50%; }
+/* map zoom and drag */
+#map { touch-action: pan-y; } /* one finger scrolls the page, two fingers pinch the map */
+#map.zoomed { touch-action: none; cursor: grab; } /* zoomed in: one finger moves the map */
+#map.dragging, #map.dragging * { cursor: grabbing; }
+#map path, #map circle { vector-effect: non-scaling-stroke; } /* outlines stay thin at any zoom */
+.mapzoom { position: absolute; left: 8px; top: 8px; display: flex; flex-direction: column; gap: 4px; z-index: 2; }
+.mapzoom .btn { width: 28px; height: 28px; padding: 0; font-size: 16px; line-height: 1; }
+.mapzoom .btn:disabled { opacity: 0.4; cursor: default; }
+.maphint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font-size: 13px; pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0,0,0,.18); z-index: 2; }

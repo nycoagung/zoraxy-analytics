@@ -287,6 +287,7 @@ async function loadWorld() {
     m.setAttribute('viewBox', `0 0 ${w.w} ${w.h}`);
     m.replaceChildren(frag);
     world = w; // only once the map is complete
+    initMapView();
   } catch (e) {
     $('mapPanel').hidden = true; // the Countries card still has the numbers
     return;
@@ -341,6 +342,118 @@ function renderMap(d) {
   $('mapNote').textContent = off.length ? 'Not on the map: ' + off.join(' \u00b7 ') : '';
   refreshMapTip();
 }
+// ---------- map zoom and drag ----------
+// The view is the SVG viewBox: zoom factor z and the top-left corner in map
+// units. Zoom with the buttons, Ctrl/Cmd + wheel, or a pinch; drag to move
+// once zoomed in. A plain wheel is left to scroll the page.
+const view = { z: 1, x: 0, y: 0 };
+const MAX_ZOOM = 24;
+const COUNTRY_DOT = 2.6;
+// Dots and rings shrink more slowly than the map grows, so cities that sit on
+// top of each other at world scale come apart when zooming in.
+const markScale = () => Math.pow(view.z, 0.8);
+function applyView(zoomChanged) {
+  const w = world.w / view.z, h = world.h / view.z;
+  view.x = Math.min(Math.max(0, view.x), world.w - w);
+  view.y = Math.min(Math.max(0, view.y), world.h - h);
+  const m = $('map');
+  m.setAttribute('viewBox', `${view.x.toFixed(2)} ${view.y.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)}`);
+  m.classList.toggle('zoomed', view.z > 1);
+  $('mapOut').disabled = $('mapReset').disabled = view.z === 1;
+  $('mapIn').disabled = view.z >= MAX_ZOOM;
+  if (!zoomChanged) return;
+  const r = (COUNTRY_DOT / markScale()).toFixed(2);
+  for (const cc of Object.keys(mapEls)) if (mapEls[cc].tagName === 'circle') mapEls[cc].setAttribute('r', r);
+  if (lastSummary) { try { renderCities(lastSummary); } catch (e) { /* dots keep their old size */ } }
+}
+// Zooms by factor, keeping the map point under the client position (cx, cy)
+// where it is; without a position, the middle of the view.
+function zoomBy(factor, cx, cy) {
+  const z = Math.min(MAX_ZOOM, Math.max(1, view.z * factor));
+  if (z === view.z) return;
+  let fx = 0.5, fy = 0.5;
+  const ctm = cx === undefined ? null : $('map').getScreenCTM();
+  if (ctm) {
+    const p = new DOMPoint(cx, cy).matrixTransform(ctm.inverse()); // client point -> map units
+    fx = Math.min(1, Math.max(0, (p.x - view.x) / (world.w / view.z)));
+    fy = Math.min(1, Math.max(0, (p.y - view.y) / (world.h / view.z)));
+  }
+  const px = view.x + (fx * world.w) / view.z, py = view.y + (fy * world.h) / view.z;
+  view.z = z;
+  view.x = px - (fx * world.w) / z;
+  view.y = py - (fy * world.h) / z;
+  hideMapTip();
+  applyView(true);
+}
+function resetView() {
+  view.z = 1; view.x = 0; view.y = 0;
+  hideMapTip();
+  applyView(true);
+}
+let hintTimer = 0;
+function mapHint() {
+  const h = $('mapHint');
+  h.textContent = (/Mac|iPhone|iPad/.test(navigator.platform) ? '\u2318' : 'Ctrl') + ' + scroll to zoom the map';
+  h.hidden = false;
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => { h.hidden = true; }, 1600);
+}
+function initMapView() {
+  const m = $('map');
+  $('mapIn').addEventListener('click', () => zoomBy(1.6));
+  $('mapOut').addEventListener('click', () => zoomBy(1 / 1.6));
+  $('mapReset').addEventListener('click', resetView);
+  $('mapZoom').hidden = false;
+  m.addEventListener('wheel', (ev) => {
+    if (!ev.ctrlKey && !ev.metaKey) { if (ev.deltaY) mapHint(); return; } // the page scrolls
+    ev.preventDefault();
+    zoomBy(Math.exp(-ev.deltaY * (ev.deltaMode ? 0.05 : 0.01)), ev.clientX, ev.clientY);
+  }, { passive: false });
+
+  const ptrs = new Map(); // pointer id -> last client position
+  let drag = null, pinch = null, moved = false;
+  const dist = () => { const [a, b] = [...ptrs.values()]; return Math.hypot(a.x - b.x, a.y - b.y) || 1; };
+  m.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    moved = false;
+    if (ptrs.size === 1) {
+      const ctm = m.getScreenCTM();
+      drag = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y, scale: ctm ? ctm.a : 1 };
+    } else if (ptrs.size === 2) {
+      drag = null;
+      pinch = { d: dist(), z: view.z };
+    }
+  });
+  m.addEventListener('pointermove', (ev) => {
+    if (!ptrs.has(ev.pointerId)) return;
+    ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pinch && ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()];
+      moved = true;
+      zoomBy((pinch.z * dist()) / pinch.d / view.z, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    } else if (drag && view.z > 1) {
+      const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+      if (!moved && Math.hypot(dx, dy) < 4) return; // still a click
+      if (!moved) { moved = true; hideMapTip(); try { m.setPointerCapture(ev.pointerId); } catch (e) { /* pointer already gone */ } }
+      m.classList.add('dragging');
+      view.x = drag.vx - dx / drag.scale;
+      view.y = drag.vy - dy / drag.scale;
+      applyView(false);
+    }
+  });
+  const end = (ev) => {
+    ptrs.delete(ev.pointerId);
+    if (ptrs.size < 2) pinch = null;
+    if (ptrs.size === 0) { drag = null; m.classList.remove('dragging'); }
+  };
+  m.addEventListener('pointerup', end);
+  m.addEventListener('pointercancel', end);
+  // the click that ends a drag or pinch must not filter by the country under it
+  m.addEventListener('click', (ev) => { if (moved) { moved = false; ev.stopPropagation(); ev.preventDefault(); } }, true);
+  applyView(true);
+}
+
 // Cities: one dot each, where the city database places it, sized by requests.
 // Dots are kept across redraws (not rebuilt), so one under the mouse stays put.
 const cityEls = new Map(); // city key -> its dot
@@ -372,7 +485,7 @@ function renderCities(d) {
       cityEls.set(r.k, n);
       g.append(n);
     }
-    const attrs = { cx: xy[0].toFixed(1), cy: xy[1].toFixed(1), r: (1.8 + (max > 1 ? (3.2 * Math.log(r.n)) / Math.log(max) : 3.2)).toFixed(1),
+    const attrs = { cx: xy[0].toFixed(1), cy: xy[1].toFixed(1), r: ((1.8 + (max > 1 ? (3.2 * Math.log(r.n)) / Math.log(max) : 3.2)) / markScale()).toFixed(2),
       class: 'city' + (state.filters.city === r.k ? ' sel' : '') };
     for (const [k, v] of Object.entries(attrs)) if (n.getAttribute(k) !== v) n.setAttribute(k, v);
   }
@@ -479,6 +592,7 @@ function loadMapTip() {
   }, live ? 150 : 400);
 }
 function showMapTip(ev, dim, key) {
+  if ($('map').classList.contains('dragging')) return;
   mapHover.x = ev.clientX;
   mapHover.y = ev.clientY;
   if (mapHover.dim === dim && mapHover.key === key) { placeMapTip(); return; }
@@ -511,7 +625,7 @@ function pulse(e) {
     y = c[1] + (Math.random() - 0.5) * 6;
   }
   for (const [cls, r] of [['pulse halo', 5], ['pulse', 5], ['pulse core', 2]]) {
-    const n = svg('circle', { class: cls, cx: x.toFixed(1), cy: y.toFixed(1), r });
+    const n = svg('circle', { class: cls, cx: x.toFixed(1), cy: y.toFixed(1), r: (r / markScale()).toFixed(2) });
     n.addEventListener('animationend', () => n.remove());
     setTimeout(() => n.remove(), 2500); // in case the animation never runs
     g.append(n);
