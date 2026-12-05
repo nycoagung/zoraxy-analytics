@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1
+
+- The map's zoom-out and reset buttons were see-through while they could
+  not be used, so the map showed through them. Now only their sign fades.
+
 ## 1.5.0
 
 Result of a second full review (security, performance, clean-up).
