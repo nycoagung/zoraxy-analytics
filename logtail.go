@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
+	"encoding/hex"
 	"encoding/json"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,10 +20,17 @@ import (
 // and moves on when a newer month's file appears. Its position is saved so a
 // restart neither loses nor repeats lines.
 
+// tailState is the saved position. Head identifies the file by its first
+// HeadLen bytes: after a restart, a file of the same name that begins
+// differently is a new file and is read from its start.
 type tailState struct {
-	File   string `json:"file"`
-	Offset int64  `json:"offset"`
+	File    string `json:"file"`
+	Offset  int64  `json:"offset"`
+	Head    string `json:"head,omitempty"`
+	HeadLen int    `json:"head_len,omitempty"`
 }
+
+const headBytes = 64 // a line starts with its time in microseconds, so this is enough
 
 type Tailer struct {
 	dir, prefix, statePath string
@@ -28,13 +38,15 @@ type Tailer struct {
 	minT                   func() int64 // lines older than this are skipped
 	onLine                 func(e *Event, rawURI string)
 
-	st      tailState
-	saved   tailState
-	saveErr bool
-	f       *os.File
-	rd      *bufio.Reader
-	Found   bool   // a log file was found
-	Err     string // last problem, for the status page
+	st       tailState
+	saved    tailState
+	saveErr  bool
+	lost     bool // the saved position could not be read
+	f        *os.File
+	rd       *bufio.Reader
+	Found    bool   // a log file was found
+	Err      string // last problem, for the status page
+	Unparsed uint64 // access log lines that could not be read
 }
 
 func NewTailer(cfg Config, onLine func(*Event, string)) *Tailer {
@@ -42,18 +54,22 @@ func NewTailer(cfg Config, onLine func(*Event, string)) *Tailer {
 		statePath: filepath.Join(cfg.DataDir, "state.json")}
 	t.minT = func() int64 { return time.Now().AddDate(0, 0, -cfg.RetentionDays).UnixMilli() }
 	if b, err := os.ReadFile(t.statePath); err == nil {
-		if err := json.Unmarshal(b, &t.st); err != nil {
-			logf("%s is damaged (%v): the position in the access log is lost", t.statePath, err)
-			t.st = tailState{}
+		if err := json.Unmarshal(b, &t.st); err != nil || t.st.File == "" || t.st.Offset < 0 {
+			// Reading every file again would store each request twice, so only
+			// new lines are read from here on.
+			logf("%s is damaged: reading continues at the end of the access log", t.statePath)
+			t.st, t.lost = tailState{}, true
+		} else {
+			t.st.File = filepath.Base(t.st.File)
 		}
-		t.st.File = filepath.Base(t.st.File)
 	}
 	return t
 }
 
 // Status describes the tailer for the status page.
 func (t *Tailer) Status() map[string]any {
-	return map[string]any{"dir": t.dir, "found": t.Found, "file": t.st.File, "offset": t.st.Offset, "error": t.Err}
+	return map[string]any{"dir": t.dir, "found": t.Found, "file": t.st.File, "offset": t.st.Offset, "error": t.Err,
+		"unparsed": t.Unparsed}
 }
 
 var logFileRe = regexp.MustCompile(`_(\d{4})-(\d{1,2})\.log$`)
@@ -84,15 +100,38 @@ func (t *Tailer) files() []string {
 	return out
 }
 
-func (t *Tailer) open(name string, offset int64) bool {
+// headOf returns a short hash of the first n bytes of f ("" when f is shorter).
+func headOf(f *os.File, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(io.NewSectionReader(f, 0, int64(n)), b); err != nil {
+		return ""
+	}
+	h := fnv.New64a()
+	h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// open starts reading name at offset. When offset continues a saved position,
+// was holds that position, and the file must still begin the way it did.
+func (t *Tailer) open(name string, offset int64, was *tailState) bool {
 	t.close()
 	f, err := os.Open(filepath.Join(t.dir, name))
 	if err != nil {
 		t.Err = err.Error()
 		return false
 	}
-	if fi, err := f.Stat(); err == nil && offset > fi.Size() {
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	if offset > size {
 		offset = 0 // the file was replaced by a shorter one
+	}
+	if offset > 0 && was != nil && was.HeadLen > 0 && headOf(f, was.HeadLen) != was.Head {
+		offset = 0 // replaced by another file of the same name while the plugin was down
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		f.Close()
@@ -101,8 +140,19 @@ func (t *Tailer) open(name string, offset int64) bool {
 	}
 	t.f, t.rd = f, bufio.NewReaderSize(f, 256*1024)
 	t.st = tailState{File: name, Offset: offset}
+	t.noteHead()
 	t.Found, t.Err = true, ""
 	return true
+}
+
+// noteHead records how the open file begins, once it is long enough.
+func (t *Tailer) noteHead() {
+	if t.st.HeadLen > 0 || t.st.Offset < headBytes {
+		return
+	}
+	if h := headOf(t.f, headBytes); h != "" {
+		t.st.Head, t.st.HeadLen = h, headBytes
+	}
 }
 
 func (t *Tailer) close() {
@@ -125,13 +175,16 @@ func (t *Tailer) Poll(maxLines int) bool {
 			return false
 		}
 		name, off := t.st.File, t.st.Offset
+		var was *tailState
 		known := false
 		for _, f := range files {
 			known = known || f == name
 		}
 		switch {
 		case known:
-		case name == "" && !t.backfill: // first start: begin at the end of the newest file
+			st := t.st
+			was = &st
+		case name == "" && (!t.backfill || t.lost): // first start: begin at the end of the newest file
 			name = files[len(files)-1]
 			if fi, err := os.Stat(filepath.Join(t.dir, name)); err == nil {
 				off = fi.Size()
@@ -153,7 +206,7 @@ func (t *Tailer) Poll(maxLines int) bool {
 				return false
 			}
 		}
-		if !t.open(name, off) {
+		if !t.open(name, off, was) {
 			return false
 		}
 	}
@@ -165,13 +218,21 @@ func (t *Tailer) Poll(maxLines int) bool {
 				t.f.Seek(t.st.Offset, io.SeekStart)
 				t.rd.Reset(t.f)
 			}
+			t.noteHead()
 			return t.atEOF()
 		}
 		t.st.Offset += int64(len(line))
 		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
 			line = line[:len(line)-1]
 		}
-		if e := parseLogLine(line, loc); e != nil && e.T >= min {
+		e := parseLogLine(line, loc)
+		if e == nil {
+			if strings.Contains(line, accessTag) {
+				t.Unparsed++
+			}
+			continue
+		}
+		if e.T >= min {
 			uri := e.Path
 			if e.Query != "" {
 				uri += "?" + e.Query
@@ -179,6 +240,7 @@ func (t *Tailer) Poll(maxLines int) bool {
 			t.onLine(e, uri)
 		}
 	}
+	t.noteHead()
 	return true
 }
 
@@ -189,15 +251,15 @@ func (t *Tailer) atEOF() bool {
 	hi, _ := t.f.Stat()
 	if err == nil && hi != nil && os.SameFile(fi, hi) {
 		if fi.Size() < t.st.Offset { // truncated in place
-			return t.open(t.st.File, 0)
+			return t.open(t.st.File, 0, nil)
 		}
 	} else if err == nil { // replaced by a new file of the same name (size rotation)
-		return t.open(t.st.File, 0)
+		return t.open(t.st.File, 0, nil)
 	}
 	files := t.files()
 	for _, f := range files {
 		if fileKey(f) > fileKey(t.st.File) {
-			return t.open(f, 0)
+			return t.open(f, 0, nil)
 		}
 	}
 	if err != nil { // current file vanished and nothing newer exists yet: its successor starts at 0

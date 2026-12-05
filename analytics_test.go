@@ -48,7 +48,7 @@ func TestMaskQuery(t *testing.T) {
 	if got != want {
 		t.Fatalf("got %q", got)
 	}
-	if got := maskQuery("a=1;state=abc;SAMLResponse=xyz&b"); got != "a=1;state=***;SAMLResponse=***&b" {
+	if got := maskQuery("a=1;state=abc&SAMLResponse=xyz;b"); got != "a=1;state=***&SAMLResponse=***" {
 		t.Fatalf("got %q", got)
 	}
 }

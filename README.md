@@ -73,7 +73,10 @@ history appears straight away.
 ## Settings
 
 Optional `config.json` in the plugin folder (see `config.example.json`); restart
-the plugin after changing it.
+the plugin after changing it. If the file is there but cannot be read (a typing
+mistake in the JSON, a wrong kind of value), the plugin records nothing and the
+page says so: the file may hold privacy settings that the defaults would undo.
+A setting it does not know is ignored, with a note on the page.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -82,12 +85,34 @@ the plugin after changing it.
 | `data_dir` | `data` | Where requests are stored, relative to the plugin folder or absolute |
 | `retention_days` | 90 | Days of requests kept |
 | `store_query` | true | Keep query strings (values of names like token, key, password are masked) |
-| `mask_ips` | false | Store only /24 (IPv4) and /48 (IPv6) prefixes |
+| `mask_ips` | false | Store only /24 (IPv4) and /48 (IPv6) prefixes, and no source port |
 | `backfill` | true | Read existing log files on first start |
-| `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them. The `CF-*` headers are believed only from Cloudflare's own ranges either way |
+| `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them, so add Cloudflare's again if you still use it. The `CF-*` headers are believed only from Cloudflare's own ranges either way. See [Client address](#client-address) |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded |
 | `cloudflare_country` | false | For requests that come through Cloudflare, take the country from Cloudflare's header instead of the built-in database. Either way the header is used when the database has no answer |
 | `city_update` | true | Download the city database and check weekly for a newer one |
+
+## Client address
+
+For a request seen through the hook, the plugin works out the visitor's
+address itself:
+
+- It starts from the address that connected to Zoraxy.
+- If that address is in `trusted_proxies`, the visitor is taken from
+  `CF-Connecting-IP` (Cloudflare's ranges only) or else from the last entry of
+  `X-Forwarded-For` that is not itself a trusted proxy.
+- No other header is used, and none from an address that is not in the list.
+
+Zoraxy's own "trust proxy headers" option is not followed here, because it
+takes the first of several headers and a visitor can send one (`X-Real-IP`)
+that Cloudflare passes on untouched. So if you run your own proxy in front of
+Zoraxy, put its address in `trusted_proxies` too; until then its requests show
+the proxy's address, marked "proxy (not in trusted_proxies)", and the page
+reminds you. Your proxy must append to `X-Forwarded-For`, which is the usual
+behaviour.
+
+A request seen only in the access log (host without the tag) has the address
+Zoraxy wrote there.
 
 ## City database
 
@@ -115,11 +140,14 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 ## Security notes
 
 - The plugin listens on 127.0.0.1 only; the page is reached through Zoraxy's
-  admin login.
+  admin login. A request that names the plugin's own port under a host name
+  is refused, so a web page elsewhere that points its name at the Zoraxy host
+  cannot read the dashboard from a browser running there.
 - Cookies, Authorization and all other headers are dropped in memory and never
   written. Referrer query strings are dropped.
 - Forwarding headers (CF-Connecting-IP, X-Forwarded-For, CF-IPCountry) are used
-  only when the connection came from a trusted proxy address.
+  only when the connection came from a trusted proxy address, see
+  [Client address](#client-address).
 - All displayed values are attacker-controlled; the page writes them as text
   only and a strict Content-Security-Policy allows no inline or outside script.
 - Data files are created with owner-only permissions in `data/`.
@@ -130,10 +158,12 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   hook.
 - Query masking goes by parameter name. A secret under a harmless name, or one
   that is part of the path (a share link, a webhook address), is stored as it
-  is; set `store_query` to false or use `ignore_hosts` where that matters.
+  is; set `store_query` to false or use `ignore_hosts` where that matters. A
+  masked value ends at the next `&`.
 - With `mask_ips` on, the city found for the full address is still stored.
 - A request with a very long address or user agent is cut to 512 bytes per
-  field; a log line over 16 KB is shortened before it is read.
+  field. No log line is too long or too oddly shaped to be recorded; the page
+  footer says so if Zoraxy ever writes one the plugin cannot read.
 
 ## Limits
 
@@ -145,6 +175,9 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   appears when it finishes.
 - A URI containing a space (possible over HTTP/2) makes Zoraxy's log line
   ambiguous; such requests are kept and marked in their detail view.
+- Zoraxy writes two log lines for a request it refuses for the rate limit.
+  The plugin joins them into one; if the second line is missing for three
+  seconds, the first is recorded alone.
 - Zoraxy shows plugins in a sandboxed frame that blocks downloads: for Export
   CSV, open the plugin page in its own tab (the page shows the address).
 - Aggregates keep at most a fixed number of distinct values per hour (for
@@ -154,8 +187,9 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 - A connection open for more than six hours (a long websocket) is counted
   twice: once when the wait for its log line ends, once when the line arrives.
 - Export CSV stops at 1,000,000 rows.
-- In time zones on a half hour, Week and Month are counted in whole UTC hours,
-  so the period and each daily bar are off by that half hour.
+- In time zones on a half hour, Month is counted in whole UTC hours, so the
+  period and each daily bar run that half hour late. Every request is still
+  counted in exactly one bar and one period.
 - Events are written to disk about once a second and are not synced: a crash
   of the plugin loses nothing, a power cut can lose the last seconds.
 - Stream (TCP/UDP) proxies are not HTTP requests and are not covered.

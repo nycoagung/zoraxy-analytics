@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	version     = "1.4.1"
+	version     = "1.5.0"
 	pluginID    = "local.zoraxy.trafficanalytics"
+	projectURL  = "https://github.com/nycoagung/zoraxy-analytics"
 	sniffPath   = "/d_sniff"
 	ingressPath = "/d_capture"
 
@@ -43,20 +44,26 @@ type App struct {
 	tail          *Tailer
 	started       time.Time
 	zoraxyVersion string
+	port          int // this server's own port
 
 	mu         sync.Mutex // guards tail and catchingUp
 	catchingUp bool
 }
 
-func main() {
-	spec := &introSpect{
-		ID: pluginID, Name: "Traffic Analytics", Author: "nycoagung",
+// pluginSpec is what the plugin tells Zoraxy about itself. index.json, which
+// the plugin store reads, says the same; a test keeps the two in step.
+func pluginSpec() *introSpect {
+	return &introSpect{
+		ID: pluginID, Name: "Traffic Analytics", Author: "nycoagung", URL: projectURL,
 		Description:  "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more.",
 		Type:         0,
 		VersionMajor: verPart(0), VersionMinor: verPart(1), VersionPatch: verPart(2),
 		DynamicCaptureSniff: sniffPath, DynamicCaptureIngress: ingressPath, UIPath: uiPath,
 	}
-	rt, err := handshake(spec)
+}
+
+func main() {
+	rt, err := handshake(pluginSpec())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -72,7 +79,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cannot open data folder:", err)
 		os.Exit(1)
 	}
-	app := &App{cfg: cfg, geo: &GeoDB{}, store: store, started: time.Now(), zoraxyVersion: rt.RuntimeConst.ZoraxyVersion}
+	app := &App{cfg: cfg, geo: &GeoDB{}, store: store, started: time.Now(), zoraxyVersion: rt.RuntimeConst.ZoraxyVersion, port: rt.Port}
 	app.geo.Load(dir)         // about a second; done before the backfill so old lines get a country too
 	app.city = NewCityDB(dir) // opens a database already on disk, so backfilled lines get a city too
 	app.pipe = NewPipeline(cfg, app.geo, app.city, store)
@@ -101,6 +108,7 @@ func main() {
 		os.Exit(1)
 	}
 	<-loopDone // nothing may be stored after the last checkpoint
+	app.pipe.SweepHalves(time.Now(), true)
 	app.checkpoint()
 	store.Close()
 }
@@ -124,11 +132,14 @@ func (a *App) loop(ctx context.Context) {
 	a.store.Prune(a.cfg.RetentionDays, time.Now())
 	lastSweep, lastPrune := time.Now(), time.Now()
 	for {
-		for more := true; more && ctx.Err() == nil; {
+		// With a config.json that cannot be used nothing is read, so the
+		// position in the log stays and the lines are there once it is fixed.
+		for more := a.cfg.Err == ""; more && ctx.Err() == nil; {
 			a.mu.Lock()
 			more = a.tail.Poll(pollLines)
 			a.catchingUp = more
 			a.mu.Unlock()
+			a.pipe.SweepHalves(time.Now(), false)
 			a.checkpoint()
 		}
 		select {

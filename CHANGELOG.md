@@ -1,5 +1,75 @@
 # Changelog
 
+## 1.5.0
+
+Result of a second full review (security, performance, clean-up).
+
+### Security
+
+- The log reader no longer drops a line it finds odd. Before, a visitor could
+  keep a request out of the dashboard with a `]` in the host name, a method
+  longer than 40 characters, or a user agent long enough to push the line over
+  16 KB. Lines are now read from the right, where the fields are certain, at
+  any length. If Zoraxy ever writes an access line the plugin cannot read, the
+  page footer counts it.
+- The visitor's address is worked out by the plugin alone, from the connecting
+  address and `trusted_proxies`. Before, Zoraxy's own answer was used as the
+  starting point, and with Zoraxy's "trust proxy headers" option on, a visitor
+  behind Cloudflare could choose it with an `X-Real-IP` header. **If you run
+  your own proxy in front of Zoraxy, add its address to `trusted_proxies`**;
+  until then its requests show the proxy's address and the page says so.
+- A `config.json` that cannot be read now stops recording, with a notice,
+  instead of silently running on the defaults (which would undo `mask_ips`,
+  `store_query` and the ignore lists). An unknown setting gets a notice.
+- A request with bytes that are not UTF-8 in its address is joined with its
+  headers; before, it was counted twice and its headers waited six hours.
+- The dashboard refuses a request that names its own port under a host name
+  (DNS rebinding from a browser on the Zoraxy host).
+- With `mask_ips` on, the source port is no longer stored.
+- A masked query value now ends at the next `&`, so a secret with a `;` in it
+  is masked whole.
+- Header values waiting for their log line are kept shorter, API queries are
+  given up after 60 seconds, the export has its own queue so it cannot hold up
+  the dashboard, and the data folder is set to owner-only also when it was
+  there already.
+
+### Fixed
+
+- A request refused for the rate limit was counted twice (as a 429 without a
+  host and as a 307). The two log lines are now joined into one.
+- A request that gave way in a full table of waiting requests was lost when
+  its host writes no log lines; it is now recorded.
+- An event is no longer lost when its day file cannot be opened: it waits and
+  is written when the disk allows, and the hourly views count it meanwhile.
+- Half a line left at the end of a day file by a crash no longer swallows the
+  next request, and one damaged line no longer hides the rest of the day.
+- After a restart, a log file that was replaced by another of the same name is
+  read from its start. A damaged position file no longer makes every request
+  count twice.
+- In time zones on a half hour, two months next to each other both counted
+  the hour between them, and a month's total was more than its bars.
+- The time of a log line keeps its milliseconds whatever the number of digits.
+- Dashboard: the selected country no longer jumps in front of the city dots;
+  an opened card keeps its place while it reloads; a list row that is open
+  stays open; the chart tooltip follows the newest data; "not connected" is
+  not shown for an answer to an older view.
+
+### Faster
+
+- The request list of Day, Week and Month reads the end of the newest file
+  instead of the whole day.
+- An opened card asks for its extra rows with the regular summary, one request
+  instead of two, and requests for a view the user has left are cancelled.
+- Old waiting requests are cleared in one pass.
+- The page's files are revalidated by content, so an update never serves a
+  stale script.
+
+### Changed
+
+- Builds use Go 1.27.4 (was 1.23.12, which no longer gets security fixes).
+- Keyboard and screen reader: the range buttons, Pause and the request rows
+  say their state; the map and chart have a text description.
+
 ## 1.4.1
 
 - The country of a request that comes through Cloudflare is now taken from the

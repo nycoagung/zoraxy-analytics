@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Config is read from config.json beside the binary. Every field is optional.
@@ -20,6 +22,13 @@ type Config struct {
 	IgnoreHosts       []string `json:"ignore_hosts"`       // hostnames never recorded
 	IgnoreIPs         []string `json:"ignore_ips"`         // addresses / CIDRs never recorded
 	CityUpdate        bool     `json:"city_update"`        // download the city database and check weekly for a newer one; default true
+
+	// Err is set when config.json is there but cannot be used. Nothing is
+	// recorded then: the file may hold privacy settings (mask_ips,
+	// store_query, the ignore lists) that the defaults would silently undo.
+	Err string `json:"-"`
+	// Warn names a setting the plugin does not know, which is ignored.
+	Warn string `json:"-"`
 }
 
 func loadConfig(dir string) Config {
@@ -29,10 +38,24 @@ func loadConfig(dir string) Config {
 		StoreQuery: true, Backfill: true, CityUpdate: true,
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if err == nil {
+	switch {
+	case err == nil:
 		if err := json.Unmarshal(b, &c); err != nil {
-			logf("config.json ignored: %v", err)
+			c.Err = err.Error()
+		} else {
+			strict := json.NewDecoder(bytes.NewReader(b))
+			strict.DisallowUnknownFields()
+			if err := strict.Decode(&Config{}); err != nil {
+				c.Warn = strings.TrimPrefix(err.Error(), "json: ")
+			}
 		}
+	case !os.IsNotExist(err):
+		c.Err = err.Error()
+	}
+	if c.Err != "" {
+		logf("config.json cannot be used (%s): nothing is recorded until it is fixed", c.Err)
+	} else if c.Warn != "" {
+		logf("config.json: %s, ignored", c.Warn)
 	}
 	if c.RetentionDays < 1 {
 		c.RetentionDays = 90

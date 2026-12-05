@@ -47,17 +47,21 @@ const (
 	flushAt      = 64 << 10 // buffered bytes that trigger a write
 	maxUnwritten = 16 << 20 // buffered bytes kept while the disk refuses writes
 	markEveryMs  = 60000    // spacing of the time -> file offset marks
-	maxScans     = 2        // file scans running at once
+	maxScans     = 2        // file scans running at once, not counting one export
+	retryMs      = 1000     // pause between write attempts made while storing
+	tailChunk    = 256 << 10
+	readBuf      = 64 << 10 // also the longest line read; stored lines are far shorter
 )
 
 var outcomeNames = [4]string{"served", "client error", "server error", "blocked"}
 
 func dimValue(e *Event, d string) string { return cut(dimRaw(e, d), maxKey) }
 
-// cut shortens without copying; for values that are already small copies.
+// cut shortens s to n bytes. A shortened value is copied, so that as a map
+// key it does not keep the longer original alive.
 func cut(s string, n int) string {
 	if len(s) > n {
-		return s[:n]
+		return strings.Clone(s[:cutLen(s, n)])
 	}
 	return s
 }
@@ -249,18 +253,20 @@ type Store struct {
 	head     int // next write position
 	n        int
 	seq      uint64
-	floor    int64 // events older than this may be missing from the ring
-	file     *os.File
+	floor    int64    // events older than this may be missing from the ring
+	file     *os.File // nil while the file of fileDay could not be opened
 	fileDay  string
-	fileSize int64  // bytes in the open file, counting buf
-	buf      []byte // lines not yet written
-	marks    []mark // for the open file
+	fileSize int64  // bytes in the file of fileDay, counting buf
+	buf      []byte // lines of fileDay not yet written
+	marks    []mark // for the file of fileDay
 	lastMark int64
+	retryAt  int64               // after a failed write, Add does not try again before this
 	hours    map[int64]*Agg      // hour start (ms) -> aggregate
 	loaded   map[string]bool     // UTC day -> hours built from its file
 	loading  map[string]*[]Event // day being built -> events that arrived meanwhile
 	loadMu   sync.Mutex          // one day is built at a time
 	scans    chan struct{}       // limits file scans running at once
+	exports  chan struct{}       // one export at a time, so exports cannot starve the dashboard
 	Written  uint64
 	Dropped  uint64 // times unwritten lines were given up
 	LastErr  string
@@ -275,8 +281,9 @@ func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	os.Chmod(dir, 0o700) // also when the folder was there already: it holds every visitor's address
 	s := &Store{dir: dir, ring: make([]Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
-		loading: map[string]*[]Event{}, scans: make(chan struct{}, maxScans)}
+		loading: map[string]*[]Event{}, scans: make(chan struct{}, maxScans), exports: make(chan struct{}, 1)}
 	s.preload()
 	return s, nil
 }
@@ -323,46 +330,55 @@ func lineTime(b []byte) (int64, bool) {
 }
 
 // readDay calls fn for the events of one day file whose time is in [from, to).
-// It starts at byte off and reads at most limit bytes (all when limit < 0).
-// Lines outside the window are skipped before they are decoded, which is most
-// of the cost. It stops early when ctx ends.
-func readDay(ctx context.Context, path string, off, limit, from, to int64, fn func(*Event)) {
+// It starts at the first line that begins at or after byte off and reads up
+// to byte end (the whole file when end < 0). Lines outside the window are
+// skipped before they are decoded, which is most of the cost. It stops early
+// when ctx ends.
+func readDay(ctx context.Context, path string, off, end, from, to int64, fn func(*Event)) {
 	f, err := os.Open(path)
 	if err != nil {
 		return // no requests that day
 	}
 	defer f.Close()
-	if off > 0 {
-		if _, err := f.Seek(off, io.SeekStart); err != nil {
-			return
-		}
+	if end < 0 {
+		end = math.MaxInt64
 	}
-	var r io.Reader = f
-	if limit >= 0 {
-		r = io.LimitReader(f, limit)
+	skip := off > 0 // start one byte early: the rest of that line is not ours
+	if skip {
+		off--
 	}
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for n := 0; sc.Scan(); n++ {
+	rd := bufio.NewReaderSize(io.NewSectionReader(f, off, end-off), readBuf)
+	for n := 0; ; n++ {
 		if n&2047 == 2047 && ctx.Err() != nil {
 			return
 		}
-		b := sc.Bytes()
-		if t, ok := lineTime(b); ok && (t < from || t >= to) {
-			continue
+		b, err := rd.ReadSlice('\n')
+		if err == bufio.ErrBufferFull { // longer than anything stored here: damage, passed over
+			skip = true
+			for err == bufio.ErrBufferFull {
+				_, err = rd.ReadSlice('\n')
+			}
 		}
-		var e Event
-		if json.Unmarshal(b, &e) == nil && e.T >= from && e.T < to && e.T > 0 { // a torn line is skipped
-			fn(&e)
+		if !skip && len(b) > 0 {
+			if t, ok := lineTime(b); !ok || (t >= from && t < to) {
+				var e Event
+				if json.Unmarshal(b, &e) == nil && e.T >= from && e.T < to && e.T > 0 { // a torn line is skipped
+					fn(&e)
+				}
+			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		logf("reading %s: %v", filepath.Base(path), err)
+		skip = false
+		if err != nil {
+			if err != io.EOF {
+				logf("reading %s: %v", filepath.Base(path), err)
+			}
+			return
+		}
 	}
 }
 
-func readWholeDay(path string, limit int64, fn func(*Event)) {
-	readDay(context.Background(), path, 0, limit, math.MinInt64, math.MaxInt64, fn)
+func readWholeDay(path string, end int64, fn func(*Event)) {
+	readDay(context.Background(), path, 0, end, math.MinInt64, math.MaxInt64, fn)
 }
 
 // preload fills the ring from the newest files so the realtime view survives a restart.
@@ -408,24 +424,20 @@ func (s *Store) Add(e *Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	day := dayOf(e.T)
-	if s.file == nil || s.fileDay != day {
+	now := time.Now().UnixMilli()
+	if s.fileDay != day {
 		s.closeFile()
-		f, err := os.OpenFile(s.path(day), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			s.LastErr = err.Error()
-			return
-		}
-		s.file, s.fileDay, s.fileSize, s.marks, s.lastMark = f, day, 0, nil, 0
-		if fi, err := f.Stat(); err == nil {
-			s.fileSize = fi.Size()
+		s.fileDay, s.fileSize, s.marks, s.lastMark = day, 0, nil, 0
+		if err := s.openLocked(); err != nil {
+			s.LastErr, s.retryAt = err.Error(), now+retryMs // the event waits in buf for the next try
 		}
 	}
-	if now := time.Now().UnixMilli(); now-s.lastMark >= markEveryMs {
+	if s.file != nil && now-s.lastMark >= markEveryMs {
 		s.marks, s.lastMark = append(s.marks, mark{now, s.fileSize}), now
 	}
 	s.buf = append(append(s.buf, line...), '\n')
 	s.fileSize += int64(len(line) + 1)
-	if len(s.buf) >= flushAt {
+	if len(s.buf) >= flushAt && now >= s.retryAt {
 		s.flushLocked()
 	}
 	s.Written++
@@ -437,47 +449,87 @@ func (s *Store) Add(e *Event) {
 	}
 }
 
+// openLocked opens the file of fileDay for appending.
+func (s *Store) openLocked() error {
+	f, err := os.OpenFile(s.path(s.fileDay), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	if size > 0 {
+		// A crash or a full disk can leave half a line at the end. It is closed
+		// here, or the next event would be glued to it and lost with it.
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], size-1); err == nil && last[0] != '\n' {
+			if _, err := f.Write([]byte{'\n'}); err != nil {
+				f.Close()
+				return err
+			}
+			size++
+		}
+	}
+	if size += int64(len(s.buf)); size != s.fileSize {
+		s.fileSize, s.marks = size, nil // marks made before the size was known do not fit
+	}
+	s.file = f
+	return nil
+}
+
 // flushLocked writes the buffered lines. When the disk refuses, the lines
 // stay buffered for the next try, up to maxUnwritten.
 func (s *Store) flushLocked() error {
-	if s.file == nil || len(s.buf) == 0 {
+	if len(s.buf) == 0 || s.fileDay == "" {
 		return nil
 	}
-	n, err := s.file.Write(s.buf)
-	s.buf = s.buf[:copy(s.buf, s.buf[n:])]
+	err := error(nil)
+	if s.file == nil {
+		err = s.openLocked()
+	}
+	if err == nil {
+		var n int
+		n, err = s.file.Write(s.buf)
+		s.buf = s.buf[:copy(s.buf, s.buf[n:])]
+	}
 	if err != nil {
-		s.LastErr = err.Error()
+		s.LastErr, s.retryAt = err.Error(), time.Now().UnixMilli()+retryMs
 		if len(s.buf) > maxUnwritten {
 			s.discardLocked()
 		}
 		return err
 	}
-	s.LastErr = ""
+	s.LastErr, s.retryAt = "", 0
 	return nil
 }
 
-// discardLocked gives up the unwritten lines. A line may be half written, so
-// a line end is kept to close it; the marks no longer fit the file.
+// discardLocked gives up the unwritten lines; the marks no longer fit the
+// file. A half-written line in the file is closed when the file is next
+// opened, so the file is closed here.
 func (s *Store) discardLocked() {
-	s.fileSize -= int64(len(s.buf)) - 1
-	s.buf = append(s.buf[:0], '\n')
+	s.fileSize -= int64(len(s.buf))
+	s.buf = s.buf[:0]
 	s.marks = nil
 	s.Dropped++
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+	}
 }
 
 func (s *Store) closeFile() {
-	if s.file == nil {
-		return
-	}
-	if s.flushLocked() != nil {
+	if s.flushLocked() != nil && len(s.buf) > 0 {
 		s.discardLocked() // these lines belong to this file and cannot go into the next
-		s.buf = s.buf[:0]
 	}
-	s.file.Close()
-	s.file = nil
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+	}
 }
 
-// Flush writes buffered events to disk.
+// Flush writes buffered events to disk. It reports an error for as long as
+// events wait unwritten.
 func (s *Store) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -528,7 +580,10 @@ func (s *Store) ensureDay(day string) {
 		s.mu.Unlock()
 		return
 	}
-	s.flushLocked()
+	var unwritten []byte // events of this day the disk has not taken yet
+	if s.flushLocked() != nil && day == s.fileDay {
+		unwritten = append(unwritten, s.buf...)
+	}
 	var size int64
 	if fi, err := os.Stat(s.path(day)); err == nil {
 		size = fi.Size()
@@ -540,6 +595,12 @@ func (s *Store) ensureDay(day string) {
 	built := map[int64]*Agg{}
 	add := func(e *Event) { hourAgg(built, e.T).Add(e) }
 	readWholeDay(s.path(day), size, add)
+	for _, line := range bytes.Split(unwritten, []byte{'\n'}) {
+		var e Event
+		if json.Unmarshal(line, &e) == nil && e.T > 0 {
+			add(&e)
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -574,35 +635,24 @@ func (s *Store) evictDays(from, to int64) {
 }
 
 // scanFiles calls fn for every stored event in [from, to) that matches,
-// oldest day first. With newestFirst the days are read newest first (events
-// inside a day still come oldest first) and fn(nil) is called after each day;
-// that is where the caller says whether it wants older days too. fn returns
-// false to stop. Only a few scans run at once and a scan ends when ctx does:
-// these are the costly queries.
-func (s *Store) scanFiles(ctx context.Context, from, to int64, f *Filter, newestFirst bool, fn func(*Event) bool) {
+// oldest day first. fn returns false to stop. Only a few scans run at once
+// (sem) and a scan ends when ctx does: these are the costly queries.
+func (s *Store) scanFiles(ctx context.Context, sem chan struct{}, from, to int64, f *Filter, fn func(*Event) bool) {
 	select {
-	case s.scans <- struct{}{}:
-		defer func() { <-s.scans }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-ctx.Done():
 		return
 	}
 	s.Flush()
-	first, last := from-from%dayMs, (to-1)-(to-1)%dayMs
 	stop := false
-	for i := int64(0); first+i*dayMs <= last && !stop && ctx.Err() == nil; i++ {
-		d := first + i*dayMs
-		if newestFirst {
-			d = last - i*dayMs
-		}
+	for d := from - from%dayMs; d < to && !stop && ctx.Err() == nil; d += dayMs {
 		day := dayOf(d)
 		readDay(ctx, s.path(day), s.startOffset(day, from), -1, from, to, func(e *Event) {
 			if !stop && f.Match(e) {
 				stop = !fn(e)
 			}
 		})
-		if newestFirst && !stop {
-			stop = !fn(nil)
-		}
 	}
 }
 
@@ -660,13 +710,25 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 	s.mu.Unlock()
 	if f.Empty() && bucket >= hourMs {
 		// Long unfiltered periods are answered from the hourly aggregates. Whole
-		// hours are used: in a time zone on a half hour the period, and each
-		// daily bar, is off by that half hour rather than read from the files.
-		h0 := from - from%hourMs
-		for d := h0 - h0%dayMs; d < to && ctx.Err() == nil; d += dayMs {
-			s.ensureDay(dayOf(d))
+		// hours are used, each hour by the period it starts in: in a time zone
+		// on a half hour the period, and each daily bar, runs that half hour
+		// late rather than being read from the files.
+		h0 := from + (hourMs-from%hourMs)%hourMs
+		for try := 0; ; try++ {
+			missing := false
+			for d := h0 - h0%dayMs; d < to && ctx.Err() == nil; d += dayMs {
+				s.ensureDay(dayOf(d))
+			}
+			s.mu.Lock()
+			// another query or the hourly clean-up may have dropped a day again
+			for d := h0 - h0%dayMs; d < to && !missing; d += dayMs {
+				missing = !s.loaded[dayOf(d)]
+			}
+			if !missing || try == 2 || ctx.Err() != nil {
+				break
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Lock()
 		for h := h0; h < to; h += hourMs {
 			if a := s.hours[h]; a != nil {
 				res.Agg.Merge(a)
@@ -680,7 +742,7 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 		s.mu.Unlock()
 		return res
 	}
-	s.scanFiles(ctx, from, to, f, false, add)
+	s.scanFiles(ctx, s.scans, from, to, f, add)
 	return res
 }
 
@@ -715,9 +777,10 @@ func (s *Store) Since(seq uint64, limit int, f *Filter) ([]Event, uint64) {
 }
 
 // Scan calls fn for every stored event in [from, to) that matches, oldest day
-// first, reading one day file at a time. fn returns false to stop.
+// first, reading one day file at a time. fn returns false to stop. It is the
+// export: one runs at a time, apart from the dashboard's own scans.
 func (s *Store) Scan(ctx context.Context, from, to int64, f *Filter, fn func(*Event) bool) {
-	s.scanFiles(ctx, from, to, f, false, fn)
+	s.scanFiles(ctx, s.exports, from, to, f, fn)
 }
 
 // Active reports, from the ring, how many distinct client addresses were seen
@@ -753,23 +816,57 @@ func (s *Store) Recent(ctx context.Context, from, to int64, limit int, f *Filter
 		s.mu.Unlock()
 	} else {
 		s.mu.Unlock()
-		var day []Event
-		s.scanFiles(ctx, from, to, f, true, func(e *Event) bool {
-			if e == nil { // a day is done; older days are read only if more is needed
-				out = append(out, day...)
-				day = day[:0]
-				return len(out) < limit
-			}
-			day = append(day, *e)
-			if len(day) > 4*limit { // keep memory bounded on busy days
-				day = append(day[:0], day[len(day)-limit:]...)
-			}
-			return true
-		})
+		out = s.recentFromFiles(ctx, from, to, limit, f)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].T > out[j].T })
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out
+}
+
+// recentFromFiles collects the last matching events of the newest day file,
+// and of older days only while more are needed. The newest events are at the
+// end of a file, so the end is read first, and more of the file only when
+// that did not give enough.
+func (s *Store) recentFromFiles(ctx context.Context, from, to int64, limit int, f *Filter) []Event {
+	select {
+	case s.scans <- struct{}{}:
+		defer func() { <-s.scans }()
+	case <-ctx.Done():
+		return nil
+	}
+	s.Flush()
+	var out []Event
+	first := from - from%dayMs
+	for d := (to - 1) - (to-1)%dayMs; d >= first && len(out) < limit && ctx.Err() == nil; d -= dayMs {
+		day := dayOf(d)
+		path := s.path(day)
+		fi, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		size, lo := fi.Size(), s.startOffset(day, from)
+		for chunk := int64(tailChunk); ctx.Err() == nil; chunk *= 8 {
+			off := size - chunk
+			if off < lo {
+				off = lo
+			}
+			var got []Event
+			readDay(ctx, path, off, size, from, to, func(e *Event) {
+				if !f.Match(e) {
+					return
+				}
+				got = append(got, *e)
+				if len(got) > 4*limit { // keep memory bounded on busy days
+					got = append(got[:0], got[len(got)-limit:]...)
+				}
+			})
+			if off == lo || len(out)+len(got) >= limit {
+				out = append(out, got...)
+				break
+			}
+		}
 	}
 	return out
 }

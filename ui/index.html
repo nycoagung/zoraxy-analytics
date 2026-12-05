@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Traffic Analytics</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -13,12 +14,12 @@
     <span id="live" class="live" role="status" title="Connection to the plugin"><i></i><span id="liveText">connecting</span></span>
   </div>
   <div class="controls">
-    <div class="seg" id="ranges" role="tablist" aria-label="Time range">
-      <button data-range="30m" role="tab">Realtime</button>
-      <button data-range="1h" role="tab">Hour</button>
-      <button data-range="24h" role="tab">Day</button>
-      <button data-range="7d" role="tab">Week</button>
-      <button data-range="30d" role="tab">Month</button>
+    <div class="seg" id="ranges" role="group" aria-label="Time range">
+      <button data-range="30m">Realtime</button>
+      <button data-range="1h">Hour</button>
+      <button data-range="24h">Day</button>
+      <button data-range="7d">Week</button>
+      <button data-range="30d">Month</button>
     </div>
     <div class="seg">
       <button id="prev" title="Earlier period" aria-label="Earlier period">&#9664;</button>
@@ -32,7 +33,7 @@
   <span id="period" class="period"></span>
   <span id="chips" class="chips"></span>
 </div>
-<div id="frameNote" class="notice" hidden></div>
+<div id="frameNote" class="notice" role="status" hidden></div>
 <div id="notice" class="notice" role="status" hidden></div>
 
 <section class="tiles" id="tiles" aria-label="Key figures"></section>
@@ -54,7 +55,7 @@
     <div class="legend" id="mapLegend"></div>
   </div>
   <div class="chartwrap">
-    <svg id="map" role="img" aria-label="World map of requests by country and city. The Countries and Cities lists below have the same numbers."></svg>
+    <svg id="map" viewBox="0 0 1000 394.4" role="img" aria-label="World map of requests by country and city. The Countries and Cities lists below have the same numbers."></svg>
     <div id="mapTip" class="tip" hidden></div>
     <div id="mapZoom" class="mapzoom" hidden>
       <button type="button" class="btn" id="mapIn" title="Zoom in" aria-label="Zoom in">+</button>
@@ -72,11 +73,11 @@
   <div class="panelhead">
     <h2 id="feedTitle">Requests</h2>
     <div>
-      <button id="pause" class="btn">Pause</button>
+      <button id="pause" class="btn" aria-pressed="false">Pause</button>
     </div>
   </div>
   <div class="tablewrap">
-    <table id="feed">
+    <table id="feed" aria-labelledby="feedTitle">
       <thead><tr>
         <th>Time</th><th>Country</th><th>Client IP</th><th>Host</th><th>Method</th><th>Path</th>
         <th class="num">Status</th><th>Device</th><th>Client</th><th>Referrer</th><th>Rule</th>

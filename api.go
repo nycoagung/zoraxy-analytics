@@ -2,11 +2,14 @@ package main
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"embed"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -33,14 +36,37 @@ func secure(h http.Handler) http.Handler {
 }
 
 // static lets the browser keep the page's own files (the map outlines are the
-// big one) and ask only whether they changed; they change with the version.
-func static(h http.Handler) http.Handler {
-	etag := `"` + version + `"`
+// big one) and ask only whether they changed. The tag is a hash of all of
+// them, so it changes exactly when a file does; the file server answers the
+// "has it changed" question itself.
+func static(files fs.FS, h http.Handler) http.Handler {
+	sum := sha256.New()
+	fs.WalkDir(files, ".", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if b, err := fs.ReadFile(files, p); err == nil {
+				io.WriteString(sum, p)
+				sum.Write(b)
+			}
+		}
+		return nil
+	})
+	etag := `"` + hex.EncodeToString(sum.Sum(nil)[:8]) + `"`
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("ETag", etag)
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// ownHost refuses a request that names this server's port under a host name.
+// Through Zoraxy the page arrives under Zoraxy's own address and port, and
+// directly it is 127.0.0.1; a name with this port is a foreign web page that
+// had its name pointed at this machine to read the dashboard (DNS rebinding).
+func (a *App) ownHost(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if host, port, err := net.SplitHostPort(r.Host); err == nil && a.port != 0 && port == strconv.Itoa(a.port) &&
+			net.ParseIP(host) == nil && !strings.EqualFold(host, "localhost") {
+			http.Error(w, "unknown host", http.StatusForbidden)
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -84,6 +110,8 @@ const (
 	csvLatCol    = 7
 	csvLonCol    = 8
 	defaultTop   = 10
+	expandTop    = 200 // rows of a card the viewer opened
+	apiTimeout   = 60 * time.Second
 )
 
 var ranges = map[string]struct{ span, bucket int64 }{
@@ -138,7 +166,7 @@ func parseFilter(r *http.Request) *Filter {
 	for k, v := range q {
 		if d := strings.TrimPrefix(k, "f."); d != k && len(v) > 0 {
 			if _, ok := dims[d]; ok {
-				f.Eq[d] = clip(v[0], maxField)
+				f.Eq[d] = clip(v[0], maxKey) // no value is longer
 			}
 		}
 	}
@@ -182,12 +210,19 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		Top      []kv `json:"top"`
 	}
 	only := r.URL.Query().Get("dim")
+	expand := map[string]bool{} // cards the viewer opened get more rows
+	for _, d := range strings.Split(r.URL.Query().Get("expand"), ",") {
+		expand[d] = true
+	}
 	dm := map[string]dimOut{}
 	for d, m := range res.Agg.Dims {
 		if only != "" && d != only {
 			continue
 		}
 		n := top
+		if expand[d] && n < expandTop {
+			n = expandTop
+		}
 		if d == "cc" && n < mapCountries { // the map needs every country
 			n = mapCountries
 		}
@@ -319,9 +354,10 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, map[string]any{
 		"version": version, "zoraxy": a.zoraxyVersion, "started": a.started.UnixMilli(), "now": time.Now().UnixMilli(),
 		"log": tail, "pipeline": a.pipe.Counters(), "store": a.store.Stats(),
-		"geo":    map[string]any{"ready": ready, "ranges": n, "source": src},
-		"city":   a.city.Status(),
-		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "cloudflare_country": a.cfg.CloudflareCountry, "city_update": a.cfg.CityUpdate},
+		"geo":  map[string]any{"ready": ready, "ranges": n, "source": src},
+		"city": a.city.Status(),
+		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "cloudflare_country": a.cfg.CloudflareCountry, "city_update": a.cfg.CityUpdate,
+			"error": a.cfg.Err, "warning": a.cfg.Warn},
 	})
 }
 
@@ -334,7 +370,7 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 // both need a cross-origin permission this server never gives. Another program
 // on the host still can; the port is local and has no login.
 func (a *App) handleSniff(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && r.Header.Get("X-Zoraxy-RequestID") != "" && r.Header.Get("Origin") == "" &&
+	if a.cfg.Err == "" && r.Method == http.MethodPost && r.Header.Get("X-Zoraxy-RequestID") != "" && r.Header.Get("Origin") == "" &&
 		strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		if body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSniff)); err == nil {
 			if s, err := decodeSniff(body); err == nil {
@@ -351,13 +387,17 @@ func (a *App) handleSniff(w http.ResponseWriter, r *http.Request) {
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(uiFS, "ui")
-	mux.Handle(uiPath+"/", secure(static(http.StripPrefix(uiPath, http.FileServer(http.FS(sub))))))
-	api := func(p string, fn http.HandlerFunc) { mux.Handle(uiPath+"/api/"+p, secure(getOnly(fn))) }
+	mux.Handle(uiPath+"/", a.ownHost(secure(static(sub, http.StripPrefix(uiPath, http.FileServer(http.FS(sub)))))))
+	// A query that takes longer than apiTimeout is given up: the page would
+	// have asked again long before. The export streams and has no such limit.
+	api := func(p string, fn http.HandlerFunc) {
+		mux.Handle(uiPath+"/api/"+p, a.ownHost(secure(http.TimeoutHandler(getOnly(fn), apiTimeout, "timeout"))))
+	}
 	api("summary", a.handleSummary)
 	api("live", a.handleLive)
 	api("events", a.handleEvents)
-	api("export.csv", a.handleExport)
 	api("status", a.handleStatus)
+	mux.Handle(uiPath+"/api/export.csv", a.ownHost(secure(getOnly(a.handleExport))))
 	mux.HandleFunc(sniffPath+"/", a.handleSniff)
 	mux.HandleFunc(ingressPath+"/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return mux

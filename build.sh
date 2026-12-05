@@ -6,7 +6,7 @@
 # builds of the same commit give the same files; override it to try another.
 set -eu
 cd "$(dirname "$0")"
-IMAGE=${IMAGE:-golang:1.23.12-alpine3.22}
+IMAGE=${IMAGE:-golang:1.27.4-alpine3.24}
 run() { docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false "$@"; }
 run "$IMAGE" sh -c 'test -z "$(gofmt -l .)" || { echo "gofmt needed:"; gofmt -l .; exit 1; }; go vet ./... && go test ./...'
 if [ "${1:-}" = "test" ]; then

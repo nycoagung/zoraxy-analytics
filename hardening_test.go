@@ -38,7 +38,7 @@ func TestForgedTailIsOdd(t *testing.T) {
 
 func TestHugeLineIsCutNotKept(t *testing.T) {
 	e := parseLogLine(logLine(time.Now(), "GET /"+strings.Repeat("a", 1<<20)+" 404"), time.Local)
-	if e == nil || e.Status != 404 || len(e.Path) != maxField || !e.Odd {
+	if e == nil || e.Status != 404 || len(e.Path) != maxField || e.Odd {
 		t.Fatalf("huge line: %+v", e != nil)
 	}
 }

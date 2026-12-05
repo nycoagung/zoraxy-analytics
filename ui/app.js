@@ -23,21 +23,49 @@ const STATUS_TEXT = { 0: 'no log line', 200: 'OK', 201: 'Created', 204: 'No Cont
   502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout', 521: 'Web Server Is Down' };
 const SRC_TEXT = { log: 'Access log only', both: 'Access log + headers', sniff: 'Headers only (no log line)' };
 
-const state = { range: '30m', shift: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
 const MAP_CITIES = 200;    // city dots drawn; the server sends this many
 const OTHER = '(other)';   // the server's row for values past its limit
-const EXPANDED_TOP = 200;  // rows in an expanded card
+const CARD_ROWS = 10;      // rows in a card; an expanded card shows up to 200 (set by the server)
 const FEED_ROWS = 400;     // rows kept in the live list
+const HISTORY_ROWS = 300;  // rows in the list of a Day, Week or Month
+const MAX_SHIFT = 400;     // periods the server lets one page back
 const PULSE_MAX_AGE = 8000; // ms: older requests get no ring on the map
 const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000; // ms
 const SLOW_TICKS = 6;      // summary ticks between refreshes of Day, Week and Month
+const HOUR_MS = 3600000, DAY_MS = 24 * HOUR_MS;
 const framed = window.self !== window.top;
-const tz = -new Date().getTimezoneOffset();
+
+// ---------- page state ----------
+// expanded: card dimension -> true. gen counts view changes, so an answer to a
+// request made for an earlier view can be told apart and dropped.
+const state = { range: '30m', shift: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
+let lastSummary = null;  // the summary on show
+let chartHover = null;   // { t: bucket start, clientX, clientY } while the mouse is on a column
+let chartWidth = 0;      // the width the chart was last drawn at
+let viewCtl = new AbortController(); // ends the requests of a view that was left
+
 const nf = new Intl.NumberFormat();
+const nfCompact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const dtf = (o) => new Intl.DateTimeFormat(undefined, o);
+const FMT = {
+  hm: dtf({ hour: '2-digit', minute: '2-digit' }),
+  hmDate: dtf({ hour: '2-digit', minute: '2-digit', day: 'numeric', month: 'short' }),
+  clock: dtf({ hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }),
+  day: dtf({ day: 'numeric', month: 'short' }),
+  dayYear: dtf({ day: 'numeric', month: 'short', year: 'numeric' }),
+  weekday: dtf({ weekday: 'short', day: 'numeric' }),
+  weekdayMonth: dtf({ weekday: 'short', day: 'numeric', month: 'short' }),
+  monthYear: dtf({ month: 'short', year: 'numeric' }),
+};
 let regionNames = null;
 try { regionNames = new Intl.DisplayNames(undefined, { type: 'region' }); } catch (e) { /* older browsers */ }
 
 const $ = (id) => document.getElementById(id);
+// setText writes only when the text changed: an unchanged status is then not
+// announced again by screen readers, and a selection in it survives a refresh.
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+const hostPort = (e) => e.h + (e.port ? ':' + e.port : '');
+const pathQuery = (e) => e.p + (e.q ? '?' + e.q : '');
 
 function el(tag, props, ...kids) {
   const n = document.createElement(tag);
@@ -94,31 +122,37 @@ function saveHash() {
 }
 function loadHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  if (RANGE_LABEL[p.get('range')]) state.range = p.get('range');
-  state.shift = Math.max(0, parseInt(p.get('shift') || '0', 10) || 0);
+  if (Object.hasOwn(RANGE_LABEL, p.get('range'))) state.range = p.get('range');
+  state.shift = Math.min(MAX_SHIFT, Math.max(0, parseInt(p.get('shift') || '0', 10) || 0));
   state.q = p.get('q') || '';
   for (const [k, v] of p) if (k.startsWith('f.') && Object.hasOwn(DIM_NAME, k.slice(2))) state.filters[k.slice(2)] = v;
 }
 function query(extra) {
+  const tz = -new Date().getTimezoneOffset(); // minutes east of UTC, as of now
   const p = new URLSearchParams({ range: state.range, shift: state.shift, tz });
   if (state.q) p.set('q', state.q);
   for (const [k, v] of Object.entries(state.filters)) p.set('f.' + k, v);
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
   return p.toString();
 }
-async function api(path, extra) {
-  const r = await fetch('api/' + path + '?' + query(extra), { cache: 'no-store', credentials: 'same-origin' });
+async function getJSON(url, signal) {
+  const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
 }
+// api asks about the current view. Its requests end when the view changes, so
+// the server stops reading for an answer nobody is waiting for.
+const api = (path, extra) => getJSON('api/' + path + '?' + query(extra), viewCtl.signal);
 
 // ---------- header, chips ----------
 function renderControls() {
   for (const b of $('ranges').querySelectorAll('button')) {
-    b.setAttribute('aria-selected', b.dataset.range === state.range ? 'true' : 'false');
+    b.setAttribute('aria-pressed', String(b.dataset.range === state.range));
   }
   $('next').disabled = state.shift === 0;
-  $('search').value = state.q;
+  $('prev').disabled = state.shift >= MAX_SHIFT;
+  // not while it is being typed in: writing the value back would eat a space just typed
+  if (document.activeElement !== $('search')) $('search').value = state.q;
   $('export').href = 'api/export.csv?' + query();
   const chips = $('chips');
   chips.replaceChildren();
@@ -139,10 +173,18 @@ function setFilter(dim, value) {
   if (state.filters[dim] === value) delete state.filters[dim]; else state.filters[dim] = value;
   changed();
 }
+function setPaused(on) {
+  state.paused = on;
+  $('pause').textContent = on ? 'Resume' : 'Pause';
+  $('pause').setAttribute('aria-pressed', String(on));
+}
 function changed() {
   saveHash();
+  setPaused(false); // a new view starts with a fresh list
   renderControls();
   state.gen++; // answers to earlier requests are now stale and get dropped
+  viewCtl.abort();
+  viewCtl = new AbortController();
   state.seq = 0;
   if (mapHover.key) { stopMapLoad(); mapHover.events = null; } // the open popup's list is for the old view
   $('feed').tBodies[0].replaceChildren();
@@ -170,52 +212,57 @@ function renderTiles(d) {
 }
 function periodName() { return state.shift ? 'selected period' : RANGE_LABEL[state.range].toLowerCase().replace(/^(day|week|month)$/, 'last $1'); }
 
-function fmtTime(ms, withDate) {
-  const d = new Date(ms);
-  const o = { hour: '2-digit', minute: '2-digit' };
-  if (withDate) Object.assign(o, { day: 'numeric', month: 'short' });
-  return d.toLocaleString(undefined, o);
-}
+const fmtTime = (ms, withDate) => (withDate ? FMT.hmDate : FMT.hm).format(ms);
+// Daily bars are cut at today's UTC offset. Across a clock change a bar then
+// starts at 23:00 or 01:00, so a day is named by the middle of its bar.
+const dayOf = (bucketStart) => bucketStart + DAY_MS / 2;
 function renderPeriod(d) {
-  const last = d.range === '30d' ? d.to - 1 : d.to;
-  const txt = d.range === '30d'
-    ? new Date(d.from).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' to ' +
-      new Date(last).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
-    : fmtTime(d.from, true) + ' to ' + fmtTime(last, true);
-  $('period').textContent = RANGE_LABEL[d.range] + ': ' + txt;
+  const daily = d.bucket >= DAY_MS;
+  const txt = daily
+    ? FMT.day.format(dayOf(d.from)) + ' to ' + FMT.dayYear.format(state.shift ? d.to - DAY_MS / 2 : d.to - 1)
+    : fmtTime(d.from, true) + ' to ' + fmtTime(d.to, true);
+  setText($('period'), RANGE_LABEL[d.range] + ': ' + txt);
 }
 
 // ---------- chart: stacked bars by outcome ----------
 function bucketLabel(d, t) {
-  if (d.bucket >= 86400000) return new Date(t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  if (d.bucket >= 3600000) return fmtTime(t, true) + ' to ' + fmtTime(t + d.bucket);
+  if (d.bucket >= DAY_MS) return FMT.weekdayMonth.format(dayOf(t));
+  if (d.bucket >= HOUR_MS) return fmtTime(t, true) + ' to ' + fmtTime(t + d.bucket);
   return fmtTime(t);
 }
 function axisLabel(d, t) {
-  if (d.bucket >= 86400000) return new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-  if (d.range === '7d') return new Date(t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' });
+  if (d.bucket >= DAY_MS) return FMT.day.format(dayOf(t));
+  if (d.range === '7d') return FMT.weekday.format(t);
   return fmtTime(t);
 }
-function niceMax(v) {
-  if (v <= 4) return 4;
-  const p = Math.pow(10, Math.floor(Math.log10(v)));
-  for (const m of [1, 2, 4, 5, 8, 10]) if (v <= m * p) return m * p;
+// The y axis has four steps of 1, 2 or 5 times a power of ten, so every grid
+// line is a whole, round number.
+function axisStep(max) {
+  const raw = Math.max(1, max / 4);
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 5]) if (raw <= m * p) return m * p;
   return 10 * p;
 }
+const bucketName = (d) => (d.bucket >= DAY_MS ? 'day' : d.bucket >= HOUR_MS ? 'hour' : 'minute');
 function renderChart(d) {
   const c = $('chart');
   const W = c.clientWidth || 900, H = 220, L = 44, R = 8, T = 8, B = 22;
+  chartWidth = W;
   c.setAttribute('viewBox', `0 0 ${W} ${H}`);
   const hover = chartHover; // redrawing removes the column under the mouse
   c.replaceChildren();
   const s = d.series;
-  const max = niceMax(Math.max(1, ...s.map((r) => r[1] + r[2] + r[3] + r[4])));
+  const totals = s.map((r) => r[1] + r[2] + r[3] + r[4]);
+  const peak = Math.max(0, ...totals);
+  const step0 = axisStep(peak);
+  const max = 4 * step0;
+  const tick = max >= 10000 ? nfCompact : nf; // long numbers would not fit the margin
   const ph = H - T - B, pw = W - L - R;
   for (let i = 0; i <= 4; i++) {
     const y = T + ph - (ph * i) / 4;
     c.append(svg('line', { class: 'gridline', x1: L, x2: W - R, y1: y, y2: y }));
     const tx = svg('text', { x: L - 6, y: y + 4, 'text-anchor': 'end' });
-    tx.textContent = nf.format((max * i) / 4);
+    tx.textContent = tick.format(step0 * i);
     c.append(tx);
   }
   const step = pw / s.length;
@@ -231,25 +278,62 @@ function renderChart(d) {
       y -= h;
       c.append(svg('rect', { class: 'c' + k, x, y: y + (h > 3 ? 1 : 0), width: bw, height: Math.max(1, h - (h > 3 ? 1 : 0)), rx: bw > 6 ? 2 : 0 }));
     }
-    const isDayStart = d.range === '7d' ? new Date(r[0]).getHours() === 0 : i % every === 0;
-    if (isDayStart) {
+    const labelled = d.range === '7d' ? new Date(r[0]).getHours() === 0 : i % every === 0;
+    if (labelled) {
       const tx = svg('text', { x: L + i * step + step / 2, y: H - 6, 'text-anchor': 'middle' });
       tx.textContent = axisLabel(d, r[0]);
       c.append(tx);
     }
-    const hit = svg('rect', { class: 'hit', x: L + i * step, y: T, width: step, height: ph });
-    hit.addEventListener('mousemove', (ev) => { chartHover = { t: r[0], clientX: ev.clientX, clientY: ev.clientY }; showTip(chartHover, d, r); });
-    hit.addEventListener('mouseleave', () => { chartHover = null; $('tip').hidden = true; });
-    c.insertBefore(hit, c.firstChild);
+    // the column's hover area; the chart's own mouse handlers (initChart) read data-i
+    c.insertBefore(svg('rect', { class: 'hit', 'data-i': i, x: L + i * step, y: T, width: step, height: ph }), c.firstChild);
   });
   // Keep an open popup in step with the new numbers, or close it if its
   // column is gone (the period changed).
   const cur = hover && s.find((r) => r[0] === hover.t);
   chartHover = cur ? hover : null;
   if (cur) showTip(hover, d, cur); else $('tip').hidden = true;
-  $('chartTitle').textContent = 'Requests per ' + (d.bucket >= 86400000 ? 'day' : d.bucket >= 3600000 ? 'hour' : 'minute');
+  setText($('chartTitle'), 'Requests per ' + bucketName(d));
+  // the chart in words, for screen readers
+  const at = totals.indexOf(peak);
+  const words = 'Requests per ' + bucketName(d) + ' by outcome: ' + nf.format(d.total) + ' in total' +
+    (peak ? ', most ' + nf.format(peak) + ' at ' + bucketLabel(d, s[at][0]) : '') + '.';
+  if (c.getAttribute('aria-label') !== words) c.setAttribute('aria-label', words);
 }
-let chartHover = null; // { t: bucket start, clientX, clientY } while the mouse is on a column
+function hideChartTip() { chartHover = null; $('tip').hidden = true; }
+function initChart() {
+  const c = $('chart');
+  c.addEventListener('mousemove', (ev) => {
+    const hit = ev.target.closest('.hit');
+    const r = hit && lastSummary && lastSummary.series[+hit.dataset.i];
+    if (!r) { hideChartTip(); return; }
+    chartHover = { t: r[0], clientX: ev.clientX, clientY: ev.clientY };
+    showTip(chartHover, lastSummary, r);
+  });
+  c.addEventListener('mouseleave', hideChartTip);
+  // redraw when the chart's own width changes (window, sidebar, zoom), once per frame
+  const redraw = () => requestAnimationFrame(() => {
+    if (lastSummary && $('chart').clientWidth !== chartWidth) draw('chart', renderChart, lastSummary);
+  });
+  if (window.ResizeObserver) new ResizeObserver(redraw).observe(c.parentNode);
+  else window.addEventListener('resize', redraw);
+}
+// placeTip puts a popup beside the pointer (client position cx, cy) inside
+// the box it belongs to: to the right, else to the left. When neither fits
+// (a narrow screen) it goes below the pointer, or above, so that it does not
+// sit on what is being pointed at.
+function placeTip(tip, box, cx, cy) {
+  const mx = cx - box.left, my = cy - box.top;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = mx + 14, y = my - 20;
+  if (x + w > box.width) x = mx - w - 14;
+  if (x < 0) {
+    x = Math.min(Math.max(0, mx - w / 2), Math.max(0, box.width - w));
+    y = my + 18;
+    if (y + h > box.height && my - h - 12 >= 0) y = my - h - 12;
+  } else if (y + h > box.height) y = box.height - h;
+  tip.style.left = Math.max(0, x) + 'px';
+  tip.style.top = Math.max(0, y) + 'px';
+}
 function showTip(ev, d, r) {
   const tip = $('tip');
   const rows = [el('div', { class: 't', text: bucketLabel(d, r[0]) })];
@@ -259,11 +343,7 @@ function showTip(ev, d, r) {
   rows.push(el('div', { class: 'r' }, el('span', { text: 'Total' }), el('span', { text: nf.format(r[1] + r[2] + r[3] + r[4]) })));
   tip.replaceChildren(...rows);
   tip.hidden = false;
-  const box = $('chart').getBoundingClientRect();
-  let x = ev.clientX - box.left + 14;
-  if (x + tip.offsetWidth > box.width) x = ev.clientX - box.left - tip.offsetWidth - 14;
-  tip.style.left = Math.max(0, x) + 'px';
-  tip.style.top = Math.max(0, Math.min(ev.clientY - box.top - 20, box.height - tip.offsetHeight)) + 'px';
+  placeTip(tip, $('chart').getBoundingClientRect(), ev.clientX, ev.clientY);
 }
 function renderLegend() {
   $('legend').replaceChildren(...OUTCOMES.map((n, k) => el('span', null, el('i', { class: 'c' + k }), n)));
@@ -282,6 +362,8 @@ async function loadWorld() {
     const frag = document.createDocumentFragment();
     for (const d of w.o) frag.append(svg('path', { class: 'land', d }));
     for (const [cc, c] of Object.entries(w.c)) mapEls[cc] = frag.appendChild(svg('path', { class: 'land', d: c.d }));
+    // the selected country's outline: above every country, below the markers
+    frag.append(svg('g', { id: 'selLayer' }));
     for (const [cc, p] of Object.entries(w.p)) mapEls[cc] = frag.appendChild(svg('circle', { class: 'dot', cx: p[0], cy: p[1], r: 2.6 }));
     for (const cc of Object.keys(mapEls)) {
       const node = mapEls[cc];
@@ -325,10 +407,16 @@ function renderMap(d) {
     const cls = base + (n ? ' has b' + mapBin(n) : '') + (state.filters.cc === cc ? ' sel' : '');
     if (node.getAttribute('class') !== cls) node.setAttribute('class', cls);
   }
-  // draw the selected country last so its outline is not covered by neighbours
-  const sel = onMap(state.filters.cc) ? mapEls[state.filters.cc] : null;
-  if (sel) $('map').insertBefore(sel, document.getElementById('cities'));
-  try { renderCities(d); } catch (e) { console.warn('city dots not drawn', e); } // the shading still stands
+  // The selected country's outline is drawn again in its own layer, so that
+  // neighbours do not cover it. The country itself stays where it is: moved
+  // to the front it would cover the markers of small states inside it.
+  const sel = onMap(state.filters.cc) && mapEls[state.filters.cc].tagName === 'path' ? state.filters.cc : '';
+  const layer = $('selLayer');
+  if (layer.getAttribute('data-cc') !== sel) {
+    layer.setAttribute('data-cc', sel);
+    layer.replaceChildren(...(sel ? [svg('path', { class: 'selout', d: mapEls[sel].getAttribute('d') })] : []));
+  }
+  draw('city dots', renderCities, d); // the shading still stands without them
   const lg = [el('span', null, el('i', { class: 'lg none' }), '0')];
   if (mapMax > 0) {
     let prev = 0;
@@ -346,8 +434,8 @@ function renderMap(d) {
   if (cityEls.size) lg.push(el('span', null, el('i', { class: 'lg city' }), 'city'));
   if (isLive()) lg.push(el('span', null, el('i', { class: 'lg ring' }), 'request just now'));
   $('mapLegend').replaceChildren(...lg);
-  $('mapTitle').textContent = isLive() ? 'Live traffic by country' : 'Traffic by country';
-  $('mapNote').textContent = off.length ? 'Not on the map: ' + off.join(' \u00b7 ') : '';
+  setText($('mapTitle'), isLive() ? 'Live traffic by country' : 'Traffic by country');
+  setText($('mapNote'), off.length ? 'Not on the map: ' + off.join(' \u00b7 ') : '');
   refreshMapTip();
 }
 // ---------- map zoom and drag ----------
@@ -372,7 +460,7 @@ function applyView(zoomChanged) {
   if (!zoomChanged) return;
   const r = (COUNTRY_DOT / markScale()).toFixed(2);
   for (const cc of Object.keys(mapEls)) if (mapEls[cc].tagName === 'circle') mapEls[cc].setAttribute('r', r);
-  if (lastSummary) { try { renderCities(lastSummary); } catch (e) { /* dots keep their old size */ } }
+  if (lastSummary) draw('city dots', renderCities, lastSummary);
 }
 // Zooms by factor, keeping the map point under the client position (cx, cy)
 // where it is; without a position, the middle of the view.
@@ -412,10 +500,16 @@ function initMapView() {
   $('mapOut').addEventListener('click', () => zoomBy(1 / 1.6));
   $('mapReset').addEventListener('click', resetView);
   $('mapZoom').hidden = false;
+  let wheel = null; // wheel steps of one frame, applied together
   m.addEventListener('wheel', (ev) => {
     if (!ev.ctrlKey && !ev.metaKey) { if (ev.deltaY) mapHint(); return; } // the page scrolls
     ev.preventDefault();
-    zoomBy(Math.exp(-ev.deltaY * (ev.deltaMode ? 0.05 : 0.01)), ev.clientX, ev.clientY);
+    if (!wheel) {
+      wheel = { f: 1, x: 0, y: 0 };
+      requestAnimationFrame(() => { const w = wheel; wheel = null; zoomBy(w.f, w.x, w.y); });
+    }
+    wheel.f *= Math.exp(-ev.deltaY * (ev.deltaMode ? 0.05 : 0.01));
+    wheel.x = ev.clientX; wheel.y = ev.clientY;
   }, { passive: false });
 
   const ptrs = new Map(); // pointer id -> last client position
@@ -455,8 +549,9 @@ function initMapView() {
     if (ptrs.size < 2) pinch = null;
     if (ptrs.size === 0) { drag = null; m.classList.remove('dragging'); }
   };
-  m.addEventListener('pointerup', end);
-  m.addEventListener('pointercancel', end);
+  // on the window: a button released outside the map must still end the drag
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
   // the click that ends a drag or pinch must not filter by the country under it
   m.addEventListener('click', (ev) => { if (moved) { moved = false; ev.stopPropagation(); ev.preventDefault(); } }, true);
   applyView(true);
@@ -472,7 +567,7 @@ function project(lat, lon) {
   return [((lon + 180) / 360) * world.w, ((MAP_TOP - lat) / (MAP_TOP - MAP_BOTTOM)) * world.h];
 }
 function renderCities(d) {
-  const g = document.getElementById('cities');
+  const g = $('cities');
   if (!g) return;
   cityCounts = Object.create(null);
   const loc = d.city_loc || {};
@@ -524,23 +619,7 @@ function hideMapTip() {
   mapHover.events = null;
   $('mapTip').hidden = true;
 }
-function placeMapTip() {
-  const tip = $('mapTip');
-  const box = $('map').getBoundingClientRect();
-  const mx = mapHover.x - box.left, my = mapHover.y - box.top;
-  const w = tip.offsetWidth, h = tip.offsetHeight;
-  let x = mx + 14, y = my - 20;
-  if (x + w > box.width) x = mx - w - 14;
-  if (x < 0) {
-    // No room on either side: go below the pointer, or above, so the popup
-    // does not sit on the country being pointed at.
-    x = Math.min(Math.max(0, mx - w / 2), Math.max(0, box.width - w));
-    y = my + 18;
-    if (y + h > box.height && my - h - 12 >= 0) y = my - h - 12;
-  } else if (y + h > box.height) y = box.height - h;
-  tip.style.left = Math.max(0, x) + 'px';
-  tip.style.top = Math.max(0, y) + 'px';
-}
+const placeMapTip = () => placeTip($('mapTip'), $('map').getBoundingClientRect(), mapHover.x, mapHover.y);
 const hoverCount = () => (mapHover.dim === 'city' ? cityCounts[mapHover.key] : mapCounts[mapHover.key]) || 0;
 function drawMapTip() {
   const { dim, key } = mapHover;
@@ -559,11 +638,11 @@ function drawMapTip() {
     else if (!recent.length) kids.push(el('div', { class: 'm', text: 'None in this period.' }));
     else {
       const rows = recent.map((e) => el('tr', null,
-        el('td', { text: (dated ? new Date(e.t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' : '') + new Date(e.t).toLocaleTimeString(undefined, { hour12: false }) }),
+        el('td', { text: (dated ? FMT.day.format(e.t) + ' ' : '') + FMT.clock.format(e.t) }),
         el('td', { text: e.ip }),
         el('td', { text: e.ci || '' }),
-        el('td', { text: e.h + (e.port ? ':' + e.port : '') }),
-        el('td', { text: e.p + (e.q ? '?' + e.q : '') })));
+        el('td', { text: hostPort(e) }),
+        el('td', { text: pathQuery(e) })));
       kids.push(el('table', { class: 'recent' + (dated ? ' dated' : '') }, el('tbody', null, ...rows)));
     }
   }
@@ -586,10 +665,7 @@ function loadMapTip() {
     const ctl = new AbortController();
     mapHover.ctl = ctl;
     let events = false;
-    try {
-      const r = await fetch('api/events?' + key, { cache: 'no-store', credentials: 'same-origin', signal: ctl.signal });
-      if (r.ok) events = (await r.json()).events || [];
-    } catch (e) { /* shown in the popup */ }
+    try { events = (await getJSON('api/events?' + key, ctl.signal)).events || []; } catch (e) { /* shown in the popup */ }
     if (ctl.signal.aborted) return; // the mouse moved on, or the view changed
     mapHover.ctl = null;
     if (events) {
@@ -617,7 +693,7 @@ function refreshMapTip() {
   if (!mapHover.ctl) loadMapTip();
 }
 function pulse(e) {
-  const g = document.getElementById('pulses');
+  const g = $('pulses');
   if (!world || !g || document.hidden || g.childElementCount > 90) return;
   let x, y;
   const at = e.la || e.lo ? project(e.la || 0, e.lo || 0) : null;
@@ -641,66 +717,66 @@ function pulse(e) {
 }
 
 // ---------- breakdown cards ----------
+// A card is built once and then updated in place, so a row or button keeps
+// keyboard focus and a click is never lost to a refresh.
+function ensureCard(wrap, dim, title) {
+  let card = wrap.querySelector(`[data-dim="${dim}"]`);
+  if (card) return card;
+  const more = el('button', { class: 'more', hidden: '', onclick: () => {
+    if (state.expanded[dim]) delete state.expanded[dim]; else state.expanded[dim] = true;
+    if (lastSummary) renderCards(lastSummary);
+    refresh(); // the longer list comes with the next summary
+  } });
+  card = el('div', { class: 'card', 'data-dim': dim },
+    el('header', null, el('h2', { text: title }), el('small')), el('div', { class: 'rows' }), el('div', { class: 'foot' }, more));
+  card.querySelector('.rows').addEventListener('click', (ev) => { // one handler for all rows
+    const b = ev.target.closest('button.row');
+    if (b && !b.disabled) setFilter(dim, b.dataset.k);
+  });
+  wrap.append(card);
+  return card;
+}
+function updateRows(rows, dim, list, total) {
+  if (!list.length) {
+    rows.replaceChildren(el('p', { class: 'empty', text: emptyText(dim) }));
+    return;
+  }
+  if (rows.firstElementChild && rows.firstElementChild.tagName !== 'BUTTON') rows.replaceChildren();
+  while (rows.children.length > list.length) rows.lastElementChild.remove();
+  while (rows.children.length < list.length) {
+    rows.append(el('button', { class: 'row' }, el('span', { class: 'fill' }), el('span', { class: 'l' }), el('span', { class: 'n' }), el('span', { class: 'p' })));
+  }
+  const max = list[0].n;
+  list.forEach((r, i) => {
+    const b = rows.children[i];
+    const text = label(dim, r.k);
+    const other = r.k === OTHER; // values past the server's limit, counted together: nothing to filter by
+    const active = !other && state.filters[dim] === r.k;
+    b.dataset.k = r.k;
+    b.disabled = other;
+    b.title = other ? 'All further values, counted together' : (active ? 'Remove filter: ' : 'Filter by: ') + text;
+    if (other) b.removeAttribute('aria-pressed'); else b.setAttribute('aria-pressed', String(active));
+    b.children[0].style.width = (100 * r.n / max).toFixed(1) + '%';
+    setText(b.children[1], (active ? '✓ ' : '') + text);
+    setText(b.children[2], nf.format(r.n));
+    setText(b.children[3], pct(r.n, total));
+  });
+}
 function renderCards(d) {
   const wrap = $('cards');
   for (const [dim, title] of CARDS) {
-    let card = wrap.querySelector(`[data-dim="${dim}"]`);
-    if (!card) {
-      card = el('div', { class: 'card', 'data-dim': dim },
-        el('header', null, el('h2', { text: title }), el('small')), el('div', { class: 'rows' }), el('div', { class: 'foot' }));
-      // one handler for all rows: the rows are reused on every refresh
-      card.querySelector('.rows').addEventListener('click', (ev) => {
-        const b = ev.target.closest('button.row');
-        if (b && b.dataset.k !== OTHER) setFilter(dim, b.dataset.k);
-      });
-      wrap.append(card);
-    }
-    const data = (state.expanded[dim] && state.expanded[dim].dims[dim]) || d.dims[dim] || { distinct: 0, top: [] };
-    card.querySelector('small').textContent = data.distinct ? nf.format(data.distinct) + (data.distinct === 1 ? ' value' : ' values') : '';
+    const card = ensureCard(wrap, dim, title);
+    const data = d.dims[dim] || { distinct: 0, top: [] };
+    if (data.distinct <= CARD_ROWS) delete state.expanded[dim]; // nothing more to show
+    const open = !!state.expanded[dim];
+    setText(card.querySelector('small'), data.distinct ? nf.format(data.distinct) + (data.distinct === 1 ? ' value' : ' values') : '');
     const rows = card.querySelector('.rows');
-    rows.classList.toggle('scroll', !!state.expanded[dim]);
-    const list = state.expanded[dim] ? data.top : data.top.slice(0, 10);
-    const max = list.length ? list[0].n : 1;
-    // Rows are updated in place rather than rebuilt, so a row keeps keyboard
-    // focus and a click is never lost to a refresh.
-    if (!list.length) {
-      rows.replaceChildren(el('p', { class: 'empty', text: emptyText(dim) }));
-    } else {
-      if (rows.firstElementChild && rows.firstElementChild.tagName !== 'BUTTON') rows.replaceChildren();
-      while (rows.children.length > list.length) rows.lastElementChild.remove();
-      while (rows.children.length < list.length) {
-        rows.append(el('button', { class: 'row' }, el('span', { class: 'fill' }), el('span', { class: 'l' }), el('span', { class: 'n' }), el('span', { class: 'p' })));
-      }
-      list.forEach((r, i) => {
-        const b = rows.children[i];
-        const text = label(dim, r.k);
-        const active = state.filters[dim] === r.k;
-        b.dataset.k = r.k;
-        b.title = (active ? 'Remove filter: ' : 'Filter by: ') + text;
-        b.setAttribute('aria-pressed', String(active));
-        b.children[0].style.width = (100 * r.n / max).toFixed(1) + '%';
-        b.children[1].textContent = (active ? '✓ ' : '') + text;
-        b.children[2].textContent = nf.format(r.n);
-        b.children[3].textContent = pct(r.n, d.total);
-      });
-    }
-    const foot = card.querySelector('.foot');
-    foot.replaceChildren();
-    if (data.distinct > 10) {
-      foot.append(el('button', { class: 'more', text: state.expanded[dim] ? 'Show top 10' : data.distinct <= 200 ? 'Show all ' + nf.format(data.distinct) : 'Show top 200 of ' + nf.format(data.distinct),
-        onclick: async () => {
-          const gen = state.gen;
-          try {
-            if (state.expanded[dim]) delete state.expanded[dim];
-            else {
-              const full = await api('summary', { top: EXPANDED_TOP, dim });
-              if (gen !== state.gen) return; // the view changed while this was loading
-              state.expanded[dim] = full;
-            }
-            renderCards(lastSummary);
-          } catch (e) { /* the live indicator shows connection problems */ }
-        } }));
-    }
+    rows.classList.toggle('scroll', open);
+    updateRows(rows, dim, open ? data.top : data.top.slice(0, CARD_ROWS), d.total);
+    const more = card.querySelector('.more');
+    more.hidden = data.distinct <= CARD_ROWS;
+    more.setAttribute('aria-expanded', String(open));
+    setText(more, open ? 'Show top ' + CARD_ROWS : data.distinct <= 200 ? 'Show all ' + nf.format(data.distinct) : 'Show top 200 of ' + nf.format(data.distinct));
   }
 }
 const NEEDS_TAG = { ref: 1, port: 1, proto: 1, sch: 1, via: 1, edge: 1, lang: 1 };
@@ -716,24 +792,33 @@ function statusCell(e) {
 const BLOCKED = ['blacklist', 'whitelist', 'ratelimit', 'exploit-blocked', 'captcha-required', 'mtls-blocked', 'plugin-deny', 'vdir-block', 'root-no_resp', 'root-teapot'];
 const blocked = (c) => BLOCKED.includes(c.startsWith('plugin-deny') ? 'plugin-deny' : c);
 
+const STATUS_COL = 6, FEED_COLS = 11;
+const rowEvent = new WeakMap(); // table row -> its request
 function eventRow(e, fresh) {
   const cells = [
-    new Date(e.t).toLocaleTimeString(undefined, { hour12: false }) + (isLive() ? '' : ' ' + new Date(e.t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })),
-    countryName(e.cc) + (e.ci ? ' \u00b7 ' + e.ci : ''), e.ip, e.h + (e.port ? ':' + e.port : ''), e.m, e.p + (e.q ? '?' + e.q : ''), null,
+    FMT.clock.format(e.t) + (isLive() ? '' : ' ' + FMT.day.format(e.t)),
+    countryName(e.cc) + (e.ci ? ' \u00b7 ' + e.ci : ''), e.ip, hostPort(e), e.m, pathQuery(e), null,
     e.d || '', e.bot || e.br || '', e.ref || '', e.c || '',
   ];
   const tr = el('tr', { class: 'ev' + (fresh ? ' new' : '') });
   cells.forEach((c, i) => {
-    const td = el('td', i === 6 ? { class: 'num' } : null);
-    if (i === 6) td.append(statusCell(e)); else { td.textContent = c; td.title = c; }
+    const td = el('td', i === STATUS_COL ? { class: 'num' } : null);
+    if (i === STATUS_COL) td.append(statusCell(e));
+    // the time is a button, so the details can be opened from the keyboard too
+    else if (i === 0) td.append(el('button', { class: 'rowbtn', 'aria-expanded': 'false', title: 'Show or hide the details', text: c }));
+    else { td.textContent = c; td.title = c; }
     tr.append(td);
   });
-  tr.addEventListener('click', () => toggleDetail(tr, e));
+  rowEvent.set(tr, e);
   return tr;
 }
-function toggleDetail(tr, e) {
+function toggleDetail(tr) {
+  const e = rowEvent.get(tr);
+  if (!e) return;
+  const btn = tr.querySelector('.rowbtn');
   const next = tr.nextElementSibling;
-  if (next && next.classList.contains('detail')) { next.remove(); return; }
+  if (next && next.classList.contains('detail')) { next.remove(); btn.setAttribute('aria-expanded', 'false'); return; }
+  btn.setAttribute('aria-expanded', 'true');
   const dl = el('dl', { class: 'dl' });
   const add = (name, value, dim, raw) => {
     if (value === undefined || value === '' || value === 0) return;
@@ -766,7 +851,7 @@ function toggleDetail(tr, e) {
   add('User agent', e.ua);
   add('Data source', SRC_TEXT[e.src] || e.src);
   if (e.odd) add('Note', 'The log line for this request was ambiguous (the URI contains a space), so method, path and user agent may have been forged by the sender.');
-  tr.after(el('tr', { class: 'detail' }, el('td', { colspan: 11 }, dl)));
+  tr.after(el('tr', { class: 'detail' }, el('td', { colspan: FEED_COLS }, dl)));
 }
 async function loadFeed() {
   const body = $('feed').tBodies[0];
@@ -779,7 +864,8 @@ async function loadFeed() {
       const first = state.seq === 0;
       const d = await api('live', { since: state.seq });
       if (gen !== state.gen) return;
-      if (state.boot && d.boot !== state.boot) { // the plugin restarted: its numbering began again
+      // the plugin restarted: its numbering began again
+      if ((state.boot && d.boot && d.boot !== state.boot) || d.seq < state.seq) {
         state.boot = d.boot; state.seq = 0;
         body.replaceChildren();
         return; // the next poll fills the list afresh
@@ -794,8 +880,10 @@ async function loadFeed() {
       }
       while (body.rows.length > FEED_ROWS) body.deleteRow(-1);
     } else {
-      const d = await api('events', { limit: 300 });
-      if (gen !== state.gen) return;
+      // a refresh must not close the details someone is reading
+      if (body.querySelector('tr.detail')) return;
+      const d = await api('events', { limit: HISTORY_ROWS });
+      if (gen !== state.gen || body.querySelector('tr.detail')) return;
       body.replaceChildren(...d.events.map((e) => eventRow(e, false)));
     }
     $('feedEmpty').hidden = body.rows.length > 0;
@@ -805,6 +893,12 @@ async function loadFeed() {
   }
 }
 let feedBusy = false;
+function initFeed() {
+  $('feed').tBodies[0].addEventListener('click', (ev) => {
+    const tr = ev.target.closest('tr.ev');
+    if (tr) toggleDetail(tr);
+  });
+}
 
 // ---------- status line ----------
 function bytes(n) {
@@ -815,17 +909,21 @@ function bytes(n) {
 }
 async function loadStatus() {
   try {
-    const s = await api('status');
+    const s = await getJSON('api/status');
     const p = s.pipeline;
     const parts = ['Plugin ' + s.version + (s.zoraxy ? ' on Zoraxy ' + s.zoraxy : ''),
       nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs) + ' requests seen with headers',
       s.store.days + ' days stored (' + bytes(s.store.bytes) + '), kept ' + s.config.retention_days + ' days'];
     if (!s.geo.ready) parts.push('country database still loading');
     const c = s.city || {};
-    if (c.loaded) parts.push('city database' + (c.built ? ' of ' + new Date(c.built).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : ''));
-    $('status').textContent = parts.join(' · ');
+    if (c.loaded) parts.push('city database' + (c.built ? ' of ' + FMT.monthYear.format(c.built) : ''));
+    if (s.log.unparsed) parts.push(nf.format(s.log.unparsed) + ' log lines not understood');
+    setText($('status'), parts.join(' · '));
     const notes = [];
-    if (!s.log.found) notes.push('The Zoraxy access log was not found in ' + s.log.dir + (s.log.error ? ' (' + s.log.error + ')' : '') + '. Set "log_dir" in config.json in the plugin folder, then restart the plugin.');
+    if (s.config.error) notes.push('Nothing is being recorded: config.json in the plugin folder cannot be read (' + s.config.error + '). Fix the file, then restart the plugin.');
+    else if (s.config.warning) notes.push('config.json in the plugin folder: ' + s.config.warning + '. That setting is ignored; check its spelling.');
+    if (p.untrusted_proxy > 0) notes.push('Some requests come through a proxy that Zoraxy trusts but this plugin does not, so they show the proxy address. Add that proxy to "trusted_proxies" in config.json in the plugin folder, then restart the plugin.');
+    if (!s.config.error && !s.log.found) notes.push('The Zoraxy access log was not found in ' + s.log.dir + (s.log.error ? ' (' + s.log.error + ')' : '') + '. Set "log_dir" in config.json in the plugin folder, then restart the plugin.');
     if (s.log.catching_up) notes.push('Reading older log files. History is still filling in.');
     if (s.store.last_error) notes.push('Storage error: ' + s.store.last_error);
     if (!c.loaded && c.downloading) notes.push('Downloading the city database (about 65 MB). Cities and exact map positions appear for requests recorded after it has loaded.');
@@ -835,37 +933,41 @@ async function loadStatus() {
     else if (p.hidden_client > 0 && p.joined === 0) notes.push('Some requests show the proxy address instead of the visitor. Assign this plugin to the tag of those hosts to see the real client IP.');
     const n = $('notice');
     n.hidden = notes.length === 0;
-    n.replaceChildren(...notes.map((t) => el('div', { text: t })));
+    if (n.textContent !== notes.join('')) n.replaceChildren(...notes.map((t) => el('div', { text: t }))); // only when it changed
   } catch (e) { /* shown by the live indicator */ }
 }
 
 // ---------- refresh loop ----------
-let lastSummary = null;
+// draw runs one part of the page; a fault in it must not stop the others.
+function draw(name, fn, d) {
+  try { fn(d); } catch (e) { console.warn(name + ' not drawn', e); }
+}
 let busy = false;
+let again = false; // a refresh was asked for while one was running
 async function refresh() {
-  if (busy) return;
+  if (busy) { again = true; return; }
   busy = true;
   const gen = state.gen;
   try {
-    const d = await api('summary');
-    const full = {};
-    for (const dim of Object.keys(state.expanded)) full[dim] = await api('summary', { top: EXPANDED_TOP, dim });
+    const open = Object.keys(state.expanded);
+    const d = await api('summary', open.length ? { expand: open.join(',') } : null);
     if (gen !== state.gen) return; // the view changed meanwhile: do not draw the old one
-    for (const dim of Object.keys(full)) if (state.expanded[dim]) state.expanded[dim] = full[dim]; // not one collapsed meanwhile
     lastSummary = d;
-    renderPeriod(d);
-    renderTiles(d);
-    renderChart(d);
-    renderCards(d);
-    try { renderMap(d); } catch (e) { console.warn('map not updated', e); } // must not stop the rest of the page
+    draw('period', renderPeriod, d);
+    draw('tiles', renderTiles, d);
+    draw('chart', renderChart, d);
+    draw('cards', renderCards, d);
+    draw('map', renderMap, d);
     $('live').className = 'live on';
-    $('liveText').textContent = state.shift ? 'history' : 'live';
+    setText($('liveText'), state.shift ? 'history' : 'live');
   } catch (e) {
-    $('live').className = 'live off';
-    $('liveText').textContent = 'not connected';
+    if (gen === state.gen) { // not a request that was ended because the view changed
+      $('live').className = 'live off';
+      setText($('liveText'), 'not connected');
+    }
   } finally {
     busy = false;
-    if (gen !== state.gen) refresh();
+    if (again || gen !== state.gen) { again = false; refresh(); }
   }
 }
 
@@ -873,23 +975,22 @@ function init() {
   loadHash();
   renderLegend();
   renderControls();
+  initChart();
+  initFeed();
   $('ranges').addEventListener('click', (ev) => {
     const r = ev.target.dataset.range;
     if (!r) return;
     state.range = r; state.shift = 0; state.expanded = {};
     changed();
   });
-  $('prev').addEventListener('click', () => { state.shift++; state.expanded = {}; changed(); });
+  $('prev').addEventListener('click', () => { if (state.shift < MAX_SHIFT) { state.shift++; state.expanded = {}; changed(); } });
   $('next').addEventListener('click', () => { if (state.shift > 0) { state.shift--; state.expanded = {}; changed(); } });
   let timer = null;
   $('search').addEventListener('input', (ev) => {
     clearTimeout(timer);
     timer = setTimeout(() => { state.q = ev.target.value.trim(); changed(); }, 350);
   });
-  $('pause').addEventListener('click', () => {
-    state.paused = !state.paused;
-    $('pause').textContent = state.paused ? 'Resume' : 'Pause';
-  });
+  $('pause').addEventListener('click', () => { setPaused(!state.paused); if (!state.paused) loadFeed(); });
   if (framed) {
     // Zoraxy shows plugins in a sandboxed frame that blocks downloads and new tabs.
     $('export').addEventListener('click', (ev) => {
@@ -900,7 +1001,12 @@ function init() {
         el('code', { text: location.href }));
     });
   }
-  window.addEventListener('resize', () => { if (lastSummary) renderChart(lastSummary); });
+  // back on the tab: show the present at once, not at the next tick
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    loadStatus();
+    if (!state.shift) { refresh(); loadFeed(); }
+  });
   refresh(); loadFeed(); loadStatus(); loadWorld();
   setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, FEED_EVERY);
   let ticks = 0;
