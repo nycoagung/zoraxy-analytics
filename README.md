@@ -113,3 +113,9 @@ Map outlines: Natural Earth (public domain), built into `ui/world.json` by
 
 Country data: IP Geolocation by [DB-IP](https://db-ip.com) (CC BY 4.0), embedded.
 Newer `geoipv4.csv` / `geoipv6.csv` files placed in `geo/` in the plugin folder are used instead.
+
+## Licence
+
+The code is under the MIT licence, see [LICENSE](LICENSE). The embedded DB-IP
+country data stays under CC BY 4.0, and the Natural Earth map outlines are
+public domain.
