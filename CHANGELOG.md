@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.1
+
+- **Dates**: Show did nothing inside Zoraxy. Zoraxy shows plugin pages in a
+  frame that does not allow forms, so the browser dropped the date range
+  before the page saw it. Show, and Enter in a date field, now work there.
+
 ## 1.6.0
 
 - Click a bar of the chart to see only its time: the figures, map,

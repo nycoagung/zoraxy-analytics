@@ -240,7 +240,7 @@ function moveCustom(dir) {
   }
   setCustom(from, to);
 }
-// The date range form. It opens with the dates of the view on show.
+// The date range panel. It opens with the dates of the view on show.
 function showDates(open) {
   $('datesForm').hidden = !open;
   $('dates').setAttribute('aria-expanded', String(open));
@@ -258,25 +258,31 @@ function showDates(open) {
   $('dTo').value = ymd(Math.max(from, to - 1));
   $('dFrom').focus();
 }
+// applyDates shows the dates chosen. The date range is not a <form>: Zoraxy shows this page in a frame
+// sandboxed without allow-forms, where a form is never submitted and its submit event never fires.
+function applyDates() {
+  for (const id of ['dFrom', 'dTo']) if (!$(id).reportValidity()) return;
+  let a = parseYmd($('dFrom').value), b = parseYmd($('dTo').value);
+  if (Number.isNaN(a) || Number.isNaN(b)) return;
+  if (b < a) [a, b] = [b, a];
+  const to = addDays(b, 1);
+  if (Math.round((to - a) / DAY_MS) > MAX_DAYS) {
+    $('dTo').setCustomValidity('Choose at most ' + MAX_DAYS + ' days.');
+    $('dTo').reportValidity();
+    return;
+  }
+  setCustom(a, to);
+  $('dates').focus(); // the date range, and the control that had the focus, are gone
+}
 function initDates() {
   $('dates').addEventListener('click', () => showDates($('datesForm').hidden));
+  $('datesShow').addEventListener('click', applyDates);
   $('datesCancel').addEventListener('click', () => { showDates(false); $('dates').focus(); });
-  $('datesForm').addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { showDates(false); $('dates').focus(); } });
-  $('datesForm').addEventListener('input', () => $('dTo').setCustomValidity(''));
-  $('datesForm').addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    let a = parseYmd($('dFrom').value), b = parseYmd($('dTo').value);
-    if (Number.isNaN(a) || Number.isNaN(b)) return;
-    if (b < a) [a, b] = [b, a];
-    const to = addDays(b, 1);
-    if (Math.round((to - a) / DAY_MS) > MAX_DAYS) {
-      $('dTo').setCustomValidity('Choose at most ' + MAX_DAYS + ' days.');
-      $('dTo').reportValidity();
-      return;
-    }
-    setCustom(a, to);
-    $('dates').focus(); // the form, and the button that had the focus, are gone
+  $('datesForm').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') { showDates(false); $('dates').focus(); }
+    else if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') { ev.preventDefault(); applyDates(); }
   });
+  $('datesForm').addEventListener('input', () => $('dTo').setCustomValidity(''));
 }
 
 function setFilter(dim, value) {
