@@ -11,14 +11,14 @@
    "type": 0,
    "version_major": 1,
    "version_minor": 6,
-   "version_patch": 1,
+   "version_patch": 2,
    "dynamic_capture_sniff": "/d_sniff",
    "dynamic_capture_ingress": "/d_capture",
    "ui_path": "/ui"
   },
   "DownloadURLs": {
-   "linux_amd64": "https://github.com/nycoagung/zoraxy-analytics/releases/download/v1.6.1/trafficanalytics_linux_amd64",
-   "linux_arm64": "https://github.com/nycoagung/zoraxy-analytics/releases/download/v1.6.1/trafficanalytics_linux_arm64"
+   "linux_amd64": "https://github.com/nycoagung/zoraxy-analytics/releases/download/v1.6.2/trafficanalytics_linux_amd64",
+   "linux_arm64": "https://github.com/nycoagung/zoraxy-analytics/releases/download/v1.6.2/trafficanalytics_linux_arm64"
   }
  }
 ]

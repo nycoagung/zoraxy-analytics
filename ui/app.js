@@ -221,13 +221,13 @@ function spanText(from, to) {
   if (addDays(from, 0) === addDays(to - 1, 0)) return FMT.weekdayYear.format(from) + ', ' + f.format(from) + ' to ' + f.format(to);
   return FMT.day.format(from) + ', ' + f.format(from) + ' to ' + FMT.dayYear.format(to) + ', ' + f.format(to);
 }
+// setCustom shows a chosen period: by Show, an arrow or a bar of the chart, so the date range panel takes
+// its dates also over dates being chosen there.
 function setCustom(from, to) {
-  showDates(false);
-  if (from === state.from && to === state.to) return;
-  state.from = from; state.to = to; state.expanded = {};
-  changed();
+  if (from !== state.from || to !== state.to) { state.from = from; state.to = to; state.expanded = {}; changed(); }
+  fillDates(true);
 }
-function clearCustom() { state.from = state.to = 0; state.expanded = {}; changed(); }
+function clearCustom() { followDates(); state.from = state.to = 0; state.expanded = {}; changed(); }
 // moveCustom shows the period just before (-1) or after (+1) the one on show.
 function moveCustom(dir) {
   let { from, to } = state;
@@ -240,22 +240,39 @@ function moveCustom(dir) {
   }
   setCustom(from, to);
 }
-// The date range panel. It opens with the dates of the view on show.
+// The date range panel. It opens with the dates of the view on show and stays open, its dates following
+// the view (Show, the arrows, a bar of the chart), until it is closed or a range is chosen.
+let datesFilled = '';    // the dates last written into the panel
+let datesEdited = false; // dates have been typed or picked there since
+// followDates makes the panel take the dates of the next view, also over dates being chosen there: the view
+// was moved on purpose. A range's dates come with its summary.
+function followDates() { datesFilled = ''; datesEdited = false; }
+// fillDates writes the dates of the view on show into the open panel. A refresh writes them only when they
+// changed and nothing has been typed or picked there; force (opening, a period chosen) writes them anyway.
+function fillDates(force) {
+  if ($('datesForm').hidden) return;
+  const now = serverNow();
+  const max = ymd(now), min = keptDays ? ymd(now - keptDays * DAY_MS) : '';
+  for (const id of ['dFrom', 'dTo']) { // only when changed: Chrome lays a date field out again and drops what is half-typed
+    if ($(id).max !== max) $(id).max = max;
+    if ($(id).min !== min) $(id).min = min;
+  }
+  let from = now, to = now + 1;
+  if (isCustom()) ({ from, to } = state);
+  else if (lastSummary && (force || shownGen === state.gen)) { from = lastSummary.from; to = Math.min(lastSummary.to, now + 1); }
+  else if (!force) return;
+  const a = ymd(from), b = ymd(Math.max(from, to - 1));
+  if (!force && (datesEdited || a + ' ' + b === datesFilled)) return;
+  // opened before the summary of the range on show came: its dates replace these when it comes
+  datesFilled = !isCustom() && shownGen !== state.gen ? '' : a + ' ' + b;
+  datesEdited = false;
+  for (const [id, v] of [['dFrom', a], ['dTo', b]]) { $(id).value = v; $(id).setCustomValidity(''); }
+}
 function showDates(open) {
   $('datesForm').hidden = !open;
   $('dates').setAttribute('aria-expanded', String(open));
   if (!open) return;
-  const now = serverNow();
-  let from = now, to = now + 1;
-  if (isCustom()) ({ from, to } = state);
-  else if (lastSummary) { from = lastSummary.from; to = Math.min(lastSummary.to, now + 1); }
-  for (const id of ['dFrom', 'dTo']) {
-    $(id).max = ymd(now);
-    $(id).min = keptDays ? ymd(now - keptDays * DAY_MS) : '';
-    $(id).setCustomValidity('');
-  }
-  $('dFrom').value = ymd(from);
-  $('dTo').value = ymd(Math.max(from, to - 1));
+  fillDates(true);
   $('dFrom').focus();
 }
 // applyDates shows the dates chosen. The date range is not a <form>: Zoraxy shows this page in a frame
@@ -271,18 +288,17 @@ function applyDates() {
     $('dTo').reportValidity();
     return;
   }
-  setCustom(a, to);
-  $('dates').focus(); // the date range, and the control that had the focus, are gone
+  setCustom(a, to); // dates given the wrong way round, or the same period again, read as shown
 }
 function initDates() {
   $('dates').addEventListener('click', () => showDates($('datesForm').hidden));
   $('datesShow').addEventListener('click', applyDates);
-  $('datesCancel').addEventListener('click', () => { showDates(false); $('dates').focus(); });
+  $('datesClose').addEventListener('click', () => { showDates(false); $('dates').focus(); });
   $('datesForm').addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') { showDates(false); $('dates').focus(); }
     else if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') { ev.preventDefault(); applyDates(); }
   });
-  $('datesForm').addEventListener('input', () => $('dTo').setCustomValidity(''));
+  $('datesForm').addEventListener('input', () => { datesEdited = true; $('dTo').setCustomValidity(''); });
 }
 
 function setFilter(dim, value) {
@@ -1170,6 +1186,7 @@ async function refresh() {
     lastSummary = d;
     shownGen = gen;
     skew = d.now - Date.now();
+    draw('dates', () => fillDates(), d);
     draw('period', renderPeriod, d);
     draw('tiles', renderTiles, d);
     draw('chart', renderChart, d);
@@ -1205,11 +1222,11 @@ function init() {
   });
   $('prev').addEventListener('click', () => {
     if (isCustom()) moveCustom(-1);
-    else if (state.shift < MAX_SHIFT) { state.shift++; state.expanded = {}; changed(); }
+    else if (state.shift < MAX_SHIFT) { followDates(); state.shift++; state.expanded = {}; changed(); }
   });
   $('next').addEventListener('click', () => {
     if (isCustom()) { if (state.to <= serverNow()) moveCustom(1); }
-    else if (state.shift > 0) { state.shift--; state.expanded = {}; changed(); }
+    else if (state.shift > 0) { followDates(); state.shift--; state.expanded = {}; changed(); }
   });
   let timer = null;
   $('search').addEventListener('input', (ev) => {

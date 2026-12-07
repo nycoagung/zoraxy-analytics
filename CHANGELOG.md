@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.2
+
+- **Dates** stays open after Show, so other dates can be chosen straight
+  away. Its dates follow the period on show (Show, the arrows, a click on a
+  bar) until it is closed with Close (was Cancel), Escape or the Dates
+  button, or Realtime, Hour, Day, Week or Month is picked. Dates being typed
+  there are left alone while the page refreshes.
+
 ## 1.6.1
 
 - **Dates**: Show did nothing inside Zoraxy. Zoraxy shows plugin pages in a

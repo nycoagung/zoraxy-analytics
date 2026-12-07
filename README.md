@@ -26,7 +26,8 @@ breakdowns, the request list and Export CSV then cover that bar, shown as a
 further in, down to one second (on a touch screen, tap once for the numbers
 and again to go in; with the keyboard, focus the chart, choose a bar with the
 arrow keys and press Enter). **Dates** chooses a range of whole days, up to
-31; the arrows then move by the same length.
+31. It stays open with the dates on show until you close it or pick Realtime,
+Hour, Day, Week or Month; the arrows then move by the same length.
 
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
