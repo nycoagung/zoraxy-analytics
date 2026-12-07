@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -477,5 +481,248 @@ func TestParseWindow(t *testing.T) {
 	}
 	if w := get("range=bogus&shift=-5&tz=99999"); w.bucket != 60000 || w.offset != 0 {
 		t.Fatalf("bad input: %+v", w)
+	}
+}
+
+func TestCustomWindow(t *testing.T) {
+	now := time.Date(2026, 12, 5, 15, 34, 20, 0, time.UTC)
+	n := now.UnixMilli()
+	get := func(q string) (window, string) {
+		r, _ := http.NewRequest("GET", "/x?"+q, nil)
+		return parseWindow(r, now)
+	}
+	ms := func(d, h, mi, s int) int64 { return time.Date(2026, 12, d, h, mi, s, 0, time.UTC).UnixMilli() }
+	q := func(from, to int64, extra string) string { return fmt.Sprintf("from=%d&to=%d%s", from, to, extra) }
+	// a bar of each view, and the bars it is drawn with
+	for _, c := range []struct {
+		from, to, bucket int64
+	}{
+		{ms(5, 15, 0, 0), ms(5, 15, 1, 0), 1000},          // a minute: by seconds
+		{ms(5, 15, 0, 0), ms(5, 15, 5, 0), 10000},         // five minutes: by 10 seconds
+		{ms(5, 14, 0, 0), ms(5, 15, 0, 0), 60000},         // an hour: by minutes
+		{ms(5, 0, 0, 0), ms(5, 12, 0, 0), 5 * 60000},      // half a day: by 5 minutes
+		{ms(4, 0, 0, 0), ms(5, 0, 0, 0), hourMs},          // a day: by hours
+		{ms(4, 0, 0, 0) - 9*dayMs, ms(5, 0, 0, 0), dayMs}, // ten days: by days
+	} {
+		w, name := get(q(c.from, c.to, "&range=7d&shift=3"))
+		if name != "custom" || w.from != c.from || w.to != c.to || w.end != c.to || w.bucket != c.bucket || w.offset != 0 || w.fold != 0 {
+			t.Fatalf("%d..%d: %s %+v", c.from, c.to, name, w)
+		}
+	}
+	// up to now: cut at now, ends later
+	if w, _ := get(q(ms(5, 15, 34, 0), ms(5, 15, 35, 0), "")); w.to != n+1 || w.end != ms(5, 15, 35, 0) || w.bucket != 1000 {
+		t.Fatalf("up to now: %+v", w)
+	}
+	// today, for a viewer at +10:00: ends now, still by hours
+	if w, _ := get(q(ms(5, 14, 0, 0), ms(6, 14, 0, 0), "&tz=600")); w.from != ms(5, 14, 0, 0) || w.to != n+1 || w.bucket != hourMs || w.offset != 0 {
+		t.Fatalf("today: %+v", w)
+	}
+	// two weeks of days at +5:30: the bars start at its midnight, whatever tz says
+	if w, _ := get(q(ms(1, 18, 30, 0)-14*dayMs, ms(1, 18, 30, 0), "&tz=-300")); w.from != ms(1, 18, 30, 0)-14*dayMs || w.to != ms(1, 18, 30, 0) || w.bucket != dayMs || w.offset != 330*60000 {
+		t.Fatalf("half hour, days: %+v", w)
+	}
+	// a day of it by hours: UTC hours, so from 00:30 to 00:30
+	if w, _ := get(q(ms(1, 18, 30, 0), ms(2, 18, 30, 0), "")); w.from != ms(1, 19, 0, 0) || w.to != ms(2, 19, 0, 0) || w.bucket != hourMs || w.offset != 0 {
+		t.Fatalf("half hour, hours: %+v", w)
+	}
+	// eight days across a clock change: still by hours
+	if w, _ := get(q(ms(1, 13, 0, 0)-20*dayMs, ms(1, 14, 0, 0)-12*dayMs, "")); w.bucket != hourMs {
+		t.Fatalf("eight days and an hour: %+v", w)
+	}
+	// ten days across the end of summer time (+11 to +10): 10 days and an hour,
+	// the hour added to the last day
+	if w, _ := get(q(ms(1, 13, 0, 0)-20*dayMs, ms(1, 14, 0, 0)-10*dayMs, "")); w.bucket != dayMs || w.fold != ms(1, 13, 0, 0)-10*dayMs {
+		t.Fatalf("clock change: %+v", w)
+	}
+	// too long: cut to the last maxCustom of it
+	if w, _ := get(q(ms(5, 0, 0, 0)-90*dayMs, ms(5, 0, 0, 0), "")); w.to-w.from != maxCustom || w.to != ms(5, 0, 0, 0) {
+		t.Fatalf("too long: %+v", w)
+	}
+	// still to come: an empty period, not an error, even far ahead
+	for _, c := range []struct{ from, to int64 }{
+		{n + 60000, n + 120000}, {n + 60000, math.MaxInt64}, {n + 3*hourMs - 1, n + 2*dayMs},
+		{n + 40*dayMs, n + 41*dayMs}, {math.MaxInt64 - 1000, math.MaxInt64}, {0, math.MaxInt64},
+	} {
+		if w, name := get(q(c.from, c.to, "")); name != "custom" || w.to != w.from || w.from < n {
+			t.Fatalf("to come %d..%d: %s %+v", c.from, c.to, name, w)
+		}
+	}
+	// nonsense is refused, whatever range says
+	for _, bad := range []string{
+		q(ms(5, 2, 0, 0), ms(5, 1, 0, 0), ""), q(ms(5, 1, 0, 0), ms(5, 1, 0, 0), ""), q(-5, 1000, ""),
+		"from=x&to=y", "from=1000", "to=1000", "from=&to=",
+		"from=9223372036854775807&to=-9223372036854775808", "from=9223372036854775807&to=9223372036854775807",
+	} {
+		if w, name := get(bad + "&range=24h"); name != "" {
+			t.Fatalf("%s: %s %+v", bad, name, w)
+		}
+	}
+}
+
+// At +5:30: a day by hours and ten days by days. Without a filter a period is
+// counted in whole UTC hours, whether it is read from memory or from the
+// hourly aggregates; with one, exactly, from memory or the files. Either way
+// every request is in one bar on the period's own steps, and the bars add up
+// to the total.
+func TestCustomHalfHourPeriods(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	from := now - now%dayMs - 15*dayMs - 5*hourMs - 30*60000 // midnight at +5:30
+	for m := int64(-120); m < 10*24*60+120; m += 10 {        // every 10 minutes, from 2 hours before to 2 after
+		st.Add(&Event{T: from + m*60000, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/", Status: 200})
+	}
+	// in the first half hour: in the exact period, not in its whole hours
+	st.Add(&Event{T: from + 5*60000, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/", Status: 200})
+	host := &Filter{Eq: map[string]string{"host": "a.example"}}
+	ctx := context.Background()
+	type res struct{ mem, memF *Result }
+	cases := []struct {
+		name          string
+		days          int64
+		whole, filter int // requests counted without and with a filter
+	}{
+		{"day by hours", 1, 144, 144}, // the period itself is whole hours, 00:30 to 00:30
+		{"ten days by days", 10, 1440, 1441},
+	}
+	wins := make([]window, len(cases))
+	got := make([]res, len(cases))
+	check := func(name string, w window, r *Result, want int) {
+		t.Helper()
+		sum := 0
+		for b, p := range r.Series {
+			if b < w.from || b >= w.to || (b-w.from)%w.bucket != 0 {
+				t.Fatalf("%s: a bar at %d, not one of the period's", name, b)
+			}
+			sum += p[0]
+		}
+		if r.Agg.Total != want || sum != want {
+			t.Fatalf("%s: total %d, bars %d, want %d", name, r.Agg.Total, sum, want)
+		}
+	}
+	for i, c := range cases {
+		r, _ := http.NewRequest("GET", fmt.Sprintf("/x?from=%d&to=%d", from, from+c.days*dayMs), nil)
+		wins[i], _ = parseWindow(r, time.UnixMilli(now))
+		w := wins[i]
+		got[i].mem = st.Query(ctx, w.from, w.to, w.bucket, w.offset, nil)
+		got[i].memF = st.Query(ctx, w.from, w.to, w.bucket, w.offset, host)
+		check(c.name+", memory", w, got[i].mem, c.whole)
+		check(c.name+", memory, filtered", w, got[i].memF, c.filter)
+	}
+	st.mu.Lock()
+	st.floor = now // as if the ring no longer held those days
+	st.mu.Unlock()
+	same := func(name string, a, b *Result) {
+		t.Helper()
+		for k, p := range a.Series {
+			if q := b.Series[k]; q == nil || *q != *p {
+				t.Fatalf("%s: bar %d is %v one way, %v the other", name, k, *p, q)
+			}
+		}
+	}
+	for i, c := range cases {
+		w := wins[i]
+		agg := st.Query(ctx, w.from, w.to, w.bucket, w.offset, nil)
+		files := st.Query(ctx, w.from, w.to, w.bucket, w.offset, host)
+		check(c.name+", hourly", w, agg, c.whole)
+		check(c.name+", files", w, files, c.filter)
+		same(c.name+", unfiltered", got[i].mem, agg)
+		same(c.name+", filtered", got[i].memF, files)
+	}
+}
+
+// A chosen period gets one bar per step from its start, its own total, and
+// an export named by its dates.
+func TestCustomPeriodSummary(t *testing.T) {
+	a, st := testApp(t)
+	now := time.Now().UnixMilli()
+	from := now - now%60000 - 60000 // the last whole minute
+	for i := int64(0); i < 60; i++ {
+		st.Add(&Event{T: from + i*1000, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/", Status: 200})
+	}
+	st.Add(&Event{T: from - 1, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/", Status: 200})
+	st.Add(&Event{T: from + 60000, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/", Status: 200})
+	h := a.routes()
+	r := httptest.NewRequest("GET", fmt.Sprintf("%s/api/summary?from=%d&to=%d", uiPath, from, from+60000), nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var out struct {
+		Range  string
+		Total  int
+		Bucket int64
+		Series [][5]int64
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err, w.Body.String())
+	}
+	if out.Range != "custom" || out.Total != 60 || out.Bucket != 1000 || len(out.Series) != 60 || out.Series[0][0] != from {
+		t.Fatalf("summary: %s total %d bucket %d, %d bars", out.Range, out.Total, out.Bucket, len(out.Series))
+	}
+	for _, b := range out.Series {
+		if b[1] != 1 {
+			t.Fatalf("bar %d has %d requests", b[0], b[1])
+		}
+	}
+	r = httptest.NewRequest("GET", fmt.Sprintf("%s/api/export.csv?from=%d&to=%d", uiPath, from, from+60000), nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	stamp := func(ms int64) string { return time.UnixMilli(ms).UTC().Format("20060102T150405Z") }
+	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="zoraxy-traffic-`+stamp(from)+"-"+stamp(from+60000)+`.csv"` {
+		t.Fatalf("export name: %s", cd)
+	}
+	if rows := strings.Count(w.Body.String(), "\n"); rows != 61 {
+		t.Fatalf("export: %d lines, want a header and 60 rows", rows)
+	}
+}
+
+// Ten days across the end of summer time: ten bars, the extra hour in the
+// last. Final once the period is well over; nonsense is refused.
+func TestCustomPeriodClockChange(t *testing.T) {
+	a, st := testApp(t)
+	now := time.Now().UnixMilli()
+	from := now - now%dayMs - 40*dayMs + 13*hourMs // midnight at +11:00
+	to := from + 10*dayMs + hourMs                 // midnight at +10:00
+	for h := from; h < to; h += hourMs {
+		st.Add(&Event{T: h + 60000, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/", Status: 200})
+	}
+	h := a.routes()
+	get := func(url string) (int, []byte) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", uiPath+url, nil))
+		return w.Code, w.Body.Bytes()
+	}
+	var out struct {
+		Total  int
+		Final  bool
+		Series [][5]int64
+	}
+	code, body := get(fmt.Sprintf("/api/summary?from=%d&to=%d", from, to))
+	if err := json.Unmarshal(body, &out); err != nil || code != 200 {
+		t.Fatal(code, err, string(body))
+	}
+	if out.Total != 241 || !out.Final || len(out.Series) != 10 || out.Series[9][0] != from+9*dayMs || out.Series[9][1] != 25 {
+		t.Fatalf("total %d, final %v, %d bars, last %v", out.Total, out.Final, len(out.Series), out.Series[len(out.Series)-1])
+	}
+	// not final while it is going on, nor just after
+	for _, q := range []string{fmt.Sprintf("from=%d&to=%d", now-hourMs, now+hourMs), fmt.Sprintf("from=%d&to=%d", now-2*60000, now-60000), "range=24h", "range=30d&shift=0"} {
+		code, body = get("/api/summary?" + q)
+		if err := json.Unmarshal(body, &out); err != nil || code != 200 || out.Final {
+			t.Fatalf("%s: final %v (%d %v)", q, out.Final, code, err)
+		}
+	}
+	// still to come: no bars, as a list
+	if code, body = get(fmt.Sprintf("/api/summary?from=%d&to=%d", now+2*hourMs, now+3*hourMs)); code != 200 || !bytes.Contains(body, []byte(`"series":[]`)) {
+		t.Fatalf("to come: %d %s", code, body)
+	}
+	if code, body = get("/api/summary?range=24h&shift=1"); json.Unmarshal(body, &out) != nil || !out.Final {
+		t.Fatalf("yesterday is not final: %d %s", code, body)
+	}
+	for _, url := range []string{"/api/summary?from=x&to=5", "/api/events?from=5", "/api/export.csv?to=5", fmt.Sprintf("/api/summary?from=%d&to=%d", to, from)} {
+		if code, _ := get(url); code != http.StatusBadRequest {
+			t.Fatalf("%s: %d, want 400", url, code)
+		}
 	}
 }

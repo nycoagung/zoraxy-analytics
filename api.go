@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,7 +99,17 @@ func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 	zw.Close()
 }
 
-type window struct{ from, to, bucket, offset int64 }
+// window is a period to show: from and to (ms, to not included, cut at
+// now), the length of a bar and where bars start (see Store.Query). end is
+// where the period ends, even if that is still to come. A bar starting at
+// fold, if set, is added to the one before it.
+type window struct{ from, to, end, bucket, offset, fold int64 }
+
+// A period's numbers are final this long after it ends: a request seen only
+// through the hook, on a host that writes no log line, is recorded pendingWait
+// later, at the next sweep. A long download, stream or websocket is recorded
+// when it ends, which can be later still; that is not waited for.
+const settleMs = int64((pendingWait + sweepEvery + 5*time.Second) / time.Millisecond)
 
 const (
 	maxShift     = 400     // periods one may page back
@@ -122,10 +133,85 @@ var ranges = map[string]struct{ span, bucket int64 }{
 	"30d": {30 * dayMs, dayMs},
 }
 
+// A period chosen by its start and end (a bar of the chart, a date range) is
+// at most maxCustom long (31 days, and the hour a clock change can add), so
+// it fits in the hourly aggregates kept in memory. Its bars are as long as
+// the first entry here that its length fits in.
+const maxCustom = 31*dayMs + hourMs
+
+var customBuckets = []struct{ upTo, bucket int64 }{
+	{2 * 60000, 1000},          // up to 2 minutes: seconds
+	{10 * 60000, 10000},        // up to 10 minutes: 10 seconds
+	{2 * hourMs, 60000},        // up to 2 hours: minutes
+	{12 * hourMs, 5 * 60000},   // up to 12 hours: 5 minutes
+	{8*dayMs + hourMs, hourMs}, // up to 8 days (and a clock change's hour): hours
+	{maxCustom, dayMs},         // longer: days
+}
+
+// customWindow reads ?from=&to= (milliseconds since 1970, to not included).
+// ok is false when one is missing or not a number, or to is not after from.
+// The bars are chosen by the length asked for, so a day that has only begun
+// is still shown by hours. A period still to come is empty.
+//
+// Bars start at from, except hourly ones: those are UTC hours, as in Day and
+// Week, and the period is moved to whole hours (in a time zone on a half hour
+// a day then runs from 00:30 to 00:30), so that each bar holds what its label
+// says whether or not a filter is set. Daily bars run from from, like Month,
+// and are counted in whole UTC hours when there is no filter.
+func customWindow(q url.Values, now int64) (window, bool) {
+	from, err1 := strconv.ParseInt(q.Get("from"), 10, 64)
+	to, err2 := strconv.ParseInt(q.Get("to"), 10, 64)
+	if err1 != nil || err2 != nil || from < 0 || to <= from {
+		return window{}, false
+	}
+	if to-from > maxCustom { // its last maxCustom
+		from = to - maxCustom
+	}
+	if lim := now + maxCustom; from > lim { // far in the future: empty either way, and kept clear of the int64 limit
+		from, to = lim, lim+(to-from)
+	}
+	w := window{from: from, to: to}
+	for _, b := range customBuckets {
+		if w.bucket = b.bucket; to-from <= b.upTo {
+			break
+		}
+	}
+	switch {
+	case w.bucket == hourMs:
+		w.from += (hourMs - w.from%hourMs) % hourMs
+		w.to += (hourMs - w.to%hourMs) % hourMs
+	case w.bucket == dayMs:
+		w.offset = (dayMs - from%dayMs) % dayMs
+		// Across a clock change a range of whole days is an hour longer than
+		// its days. That hour goes into the last day, not a bar of its own.
+		if rem := (to - from) % dayMs; rem != 0 && rem <= hourMs {
+			w.fold = to - rem
+		}
+	default:
+		w.offset = (w.bucket - from%w.bucket) % w.bucket
+	}
+	w.end = w.to
+	if w.to > now {
+		w.to = now + 1
+	}
+	if w.to < w.from { // still to come
+		w.to = w.from
+	}
+	return w, true
+}
+
 // parseWindow turns ?range=&shift=&tz= into a time window. shift moves the
 // window back by whole periods; tz is the viewer's offset in minutes east of UTC.
+// ?from=&to= choose the period directly instead (see customWindow); the name
+// is empty when they make no sense.
 func parseWindow(r *http.Request, now time.Time) (window, string) {
 	q := r.URL.Query()
+	if q.Has("from") || q.Has("to") {
+		if w, ok := customWindow(q, now.UnixMilli()); ok {
+			return w, "custom"
+		}
+		return window{}, ""
+	}
 	name := q.Get("range")
 	rg, ok := ranges[name]
 	if !ok {
@@ -154,6 +240,7 @@ func parseWindow(r *http.Request, now time.Time) (window, string) {
 	}
 	w.to = end - shift*rg.span
 	w.from = w.to - rg.span
+	w.end = w.to
 	if shift == 0 && w.to > n {
 		w.to = n + 1
 	}
@@ -196,9 +283,21 @@ func topN(m map[string]int, n int) []kv {
 	return out
 }
 
+// badWindow answers a request whose from and to make no sense.
+func badWindow(w http.ResponseWriter, name string) bool {
+	if name == "" {
+		http.Error(w, "from and to must be milliseconds since 1970, from before to", http.StatusBadRequest)
+		return true
+	}
+	return false
+}
+
 func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	win, name := parseWindow(r, now)
+	if badWindow(w, name) {
+		return
+	}
 	f := parseFilter(r)
 	top, _ := strconv.Atoi(r.URL.Query().Get("top"))
 	if top < 1 || top > 1000 {
@@ -237,9 +336,19 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 			locs[c.K] = l
 		}
 	}
-	var series [][5]int64
+	if p := res.Series[win.fold]; win.fold > 0 && p != nil { // into the bar before it
+		q := res.Series[win.fold-win.bucket]
+		if q == nil {
+			q = new([4]int)
+			res.Series[win.fold-win.bucket] = q
+		}
+		for i := range p {
+			q[i] += p[i]
+		}
+	}
+	series := [][5]int64{} // [] for a period still to come, not null
 	first := (win.from+win.offset)/win.bucket*win.bucket - win.offset
-	for t := first; t < win.to; t += win.bucket {
+	for t := first; t < win.to && (win.fold == 0 || t < win.fold); t += win.bucket {
 		row := [5]int64{t}
 		if p := res.Series[t]; p != nil {
 			for i, v := range p {
@@ -249,10 +358,14 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		series = append(series, row)
 	}
 	n := now.UnixMilli()
+	end := win.end // as counted: see Store.Query
+	if f.Empty() && win.bucket >= hourMs {
+		end += (hourMs - end%hourMs) % hourMs
+	}
 	ips5, req1 := a.store.Active(n, f)
 	_, capped := res.Agg.Dims["ip"][otherLabel] // more addresses than are counted one by one
 	writeJSON(w, r, map[string]any{
-		"range": name, "from": win.from, "to": win.to, "bucket": win.bucket, "now": n,
+		"range": name, "from": win.from, "to": win.to, "bucket": win.bucket, "now": n, "final": n >= end+settleMs,
 		"total": res.Agg.Total, "out": res.Agg.Out, "bots": res.Agg.Bots,
 		"unique_ips": uniques(res.Agg.Dims["ip"]), "unique_ips_capped": capped, "active_ips_5m": ips5, "req_last_min": req1,
 		"series": series, "dims": dm, "city_loc": locs,
@@ -271,7 +384,10 @@ func (a *App) handleLive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
-	win, _ := parseWindow(r, time.Now())
+	win, name := parseWindow(r, time.Now())
+	if badWindow(w, name) {
+		return
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit < 1 || limit > 2000 {
 		limit = 200
@@ -303,6 +419,13 @@ func csvSafe(s string) string {
 
 func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 	win, name := parseWindow(r, time.Now())
+	if badWindow(w, name) {
+		return
+	}
+	if name == "custom" { // name the file by its period, in UTC
+		stamp := func(ms int64) string { return time.UnixMilli(ms).UTC().Format("20060102T150405Z") }
+		name = stamp(win.from) + "-" + stamp(win.to)
+	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="zoraxy-traffic-`+name+`.csv"`)
 	cw := csv.NewWriter(w)

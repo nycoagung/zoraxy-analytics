@@ -20,6 +20,7 @@
       <button data-range="24h">Day</button>
       <button data-range="7d">Week</button>
       <button data-range="30d">Month</button>
+      <button id="dates" aria-pressed="false" aria-expanded="false" aria-controls="datesForm" title="Choose a date range">Dates</button>
     </div>
     <div class="seg">
       <button id="prev" title="Earlier period" aria-label="Earlier period">&#9664;</button>
@@ -29,6 +30,13 @@
     <a id="export" class="btn" href="api/export.csv" download>Export CSV</a>
   </div>
 </header>
+<form id="datesForm" class="dates" aria-label="Date range" hidden>
+  <label>From <input type="date" id="dFrom" required></label>
+  <label>to <input type="date" id="dTo" required></label>
+  <button type="submit" class="btn">Show</button>
+  <button type="button" class="btn" id="datesCancel">Cancel</button>
+  <span class="hint">Up to 31 days, both included. A click on a bar of the chart shows just its time.</span>
+</form>
 <div class="sub">
   <span id="period" class="period"></span>
   <span id="chips" class="chips"></span>
@@ -44,8 +52,8 @@
     <div class="legend" id="legend"></div>
   </div>
   <div class="chartwrap">
-    <svg id="chart" role="img" aria-label="Requests over time by outcome"></svg>
-    <div id="tip" class="tip" hidden></div>
+    <svg id="chart" role="img" tabindex="0" aria-label="Requests over time by outcome"></svg>
+    <div id="tip" class="tip" aria-live="polite" hidden></div>
   </div>
 </section>
 

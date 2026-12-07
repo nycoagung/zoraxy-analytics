@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.6.0
+
+- Click a bar of the chart to see only its time: the figures, map,
+  breakdowns, request list and Export CSV then cover that day, hour, minute
+  or second. It shows as a "Time" filter; remove it to go back to the view
+  you came from. Bars can be clicked again to go further in, down to one
+  second. On a touch screen the first tap shows the bar's numbers and a
+  second tap goes in. With the keyboard, the arrow keys go from bar to bar
+  on the focused chart and Enter goes in.
+- **Dates** chooses a range of whole days (up to 31, both included). The
+  arrows then move by the same length.
+- A chosen period gets bars that fit its length (seconds, 10 seconds,
+  minutes, 5 minutes, hours or days), and its export file is named by its
+  start and end.
+- A period that has ended, chosen or paged back to, keeps refreshing for
+  about five minutes after its end, until requests seen only through the
+  hook on hosts without request logging are in, and then stops. A long
+  download or stream that ends later still is not waited for.
+- Unfiltered periods read from memory are now counted in whole UTC hours, as
+  they already were when read from the hourly totals, so in a time zone on a
+  half hour the answer no longer depends on where it was read from.
+- API: `summary`, `events` and `export.csv` take `from` and `to`
+  (milliseconds since 1970, `to` not included) instead of `range`. A longer
+  span than 31 days is cut to its last 31 days, a period still to come is
+  empty, and `from`/`to` that make no sense get a 400. `summary` says
+  `final` once the period is over and the usual late requests are in.
+
 ## 1.5.1
 
 - The map's zoom-out and reset buttons were see-through while they could

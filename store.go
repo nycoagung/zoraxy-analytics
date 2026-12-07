@@ -683,7 +683,21 @@ type Result struct {
 // bucket boundaries so that daily buckets follow the viewer's time zone.
 func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Filter) *Result {
 	res := &Result{Agg: newAggScaled(resultScale), Series: map[int64]*[4]int{}}
+	// Long unfiltered periods are counted in whole UTC hours, each hour by the
+	// bar it starts in, which is how the hourly aggregates hold them: in a time
+	// zone on a half hour the period, and each bar, then run that half hour
+	// late. Read from the ring they are counted the same way, so the answer does
+	// not depend on where it came from, and periods next to each other never
+	// both count the hour they share.
+	hours := f.Empty() && bucket >= hourMs
+	if hours {
+		from += (hourMs - from%hourMs) % hourMs
+		to += (hourMs - to%hourMs) % hourMs
+	}
 	slot := func(t int64) *[4]int {
+		if hours {
+			t -= t % hourMs
+		}
 		b := (t+offset)/bucket*bucket - offset
 		p := res.Series[b]
 		if p == nil {
@@ -708,12 +722,8 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 		return res
 	}
 	s.mu.Unlock()
-	if f.Empty() && bucket >= hourMs {
-		// Long unfiltered periods are answered from the hourly aggregates. Whole
-		// hours are used, each hour by the period it starts in: in a time zone
-		// on a half hour the period, and each daily bar, runs that half hour
-		// late rather than being read from the files.
-		h0 := from + (hourMs-from%hourMs)%hourMs
+	if hours { // from the hourly aggregates rather than the files
+		h0 := from
 		for try := 0; ; try++ {
 			missing := false
 			for d := h0 - h0%dayMs; d < to && ctx.Err() == nil; d += dayMs {

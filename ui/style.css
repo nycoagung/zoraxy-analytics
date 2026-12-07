@@ -43,8 +43,14 @@ a { color: var(--accent); }
 .btn:hover:not(:disabled) { background: var(--hover); }
 input[type=search] { border: 1px solid var(--line); background: var(--surface); color: var(--text);
   border-radius: 6px; padding: 6px 10px; font: inherit; width: 260px; max-width: 100%; }
+.dates { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 10px; }
+.dates label { display: inline-flex; align-items: center; gap: 6px; }
+.dates input { border: 1px solid var(--line); background: var(--surface); color: var(--text);
+  border-radius: 6px; padding: 5px 8px; font: inherit; }
+.dates .hint { color: var(--muted); font-size: 12px; flex-basis: 100%; text-align: right; }
 .sub { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0 12px; min-height: 26px; }
 .period { color: var(--muted); }
+.period:empty { display: none; }
 .chips { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 .chip { border: 1px solid var(--accent); color: var(--text); background: var(--barfill); border-radius: 14px;
   padding: 2px 6px 2px 10px; font: inherit; font-size: 13px; cursor: pointer; max-width: 420px;
@@ -73,6 +79,8 @@ input[type=search] { border: 1px solid var(--line); background: var(--surface); 
 /* bars, labels and grid lines let the mouse through to the column's hover area beneath */
 #chart rect:not(.hit), #chart text, #chart line { pointer-events: none; }
 #chart .hit { fill: transparent; }
+#chart.zoom .hit { cursor: pointer; }
+#chart .hit.key { fill: var(--hover); stroke: var(--accent); stroke-width: 1; }
 #chart .hit:hover { fill: var(--hover); }
 .tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line);
   border-radius: 6px; padding: 8px 10px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.18); white-space: nowrap; z-index: 2; }

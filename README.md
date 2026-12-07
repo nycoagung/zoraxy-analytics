@@ -20,6 +20,14 @@ dot at its own position, new requests ring at the city, and there is a Cities
 breakdown. Zoom the map with the buttons, Ctrl/Cmd + scroll or a pinch, and
 drag to move it.
 
+Click a bar of the chart to see only its time: every figure, the map, the
+breakdowns, the request list and Export CSV then cover that bar, shown as a
+"Time" filter that you remove to go back. Bars can be clicked again to go
+further in, down to one second (on a touch screen, tap once for the numbers
+and again to go in; with the keyboard, focus the chart, choose a bar with the
+arrow keys and press Enter). **Dates** chooses a range of whole days, up to
+31; the arrows then move by the same length.
+
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
 rate limit, ...), user agent, device, OS, browser, bot or tool name. With the
@@ -196,9 +204,12 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 - A connection open for more than six hours (a long websocket) is counted
   twice: once when the wait for its log line ends, once when the line arrives.
 - Export CSV stops at 1,000,000 rows.
-- In time zones on a half hour, Month is counted in whole UTC hours, so the
-  period and each daily bar run that half hour late. Every request is still
-  counted in exactly one bar and one period.
+- In time zones on a half hour, hours are UTC hours: in Day, Week and a
+  chosen period shown by hours each bar runs from half past to half past, and
+  a chosen day runs from 00:30 to 00:30. Month and periods shown by days are
+  counted in whole UTC hours when no filter is set, so they and each daily
+  bar run that half hour late. Every request is still counted in exactly one
+  bar and one period.
 - Events are written to disk about once a second and are not synced: a crash
   of the plugin loses nothing, a power cut can lose the last seconds.
 - Stream (TCP/UDP) proxies are not HTTP requests and are not covered.

@@ -29,6 +29,7 @@ const CARD_ROWS = 10;      // rows in a card; an expanded card shows up to 200 (
 const FEED_ROWS = 400;     // rows kept in the live list
 const HISTORY_ROWS = 300;  // rows in the list of a Day, Week or Month
 const MAX_SHIFT = 400;     // periods the server lets one page back
+const MAX_DAYS = 31;       // the longest date range the server takes
 const PULSE_MAX_AGE = 8000; // ms: older requests get no ring on the map
 const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000; // ms
 const SLOW_TICKS = 6;      // summary ticks between refreshes of Day, Week and Month
@@ -37,9 +38,15 @@ const framed = window.self !== window.top;
 
 // ---------- page state ----------
 // expanded: card dimension -> true. gen counts view changes, so an answer to a
-// request made for an earlier view can be told apart and dropped.
-const state = { range: '30m', shift: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
+// request made for an earlier view can be told apart and dropped. from and to
+// (ms, to not included) are a period chosen by a bar of the chart or by dates;
+// 0 while a range is on show, and range and shift are then the view to go back to.
+const state = { range: '30m', shift: 0, from: 0, to: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
 let lastSummary = null;  // the summary on show
+let shownGen = -1;       // the view (state.gen) that lastSummary is for
+let skew = 0;            // ms the plugin's clock is ahead of this browser's
+const serverNow = () => Date.now() + skew;
+let keptDays = 0;        // days the plugin keeps, once the status has said
 let chartHover = null;   // { t: bucket start, clientX, clientY } while the mouse is on a column
 let chartWidth = 0;      // the width the chart was last drawn at
 let viewCtl = new AbortController(); // ends the requests of a view that was left
@@ -49,12 +56,14 @@ const nfCompact = new Intl.NumberFormat(undefined, { notation: 'compact', maximu
 const dtf = (o) => new Intl.DateTimeFormat(undefined, o);
 const FMT = {
   hm: dtf({ hour: '2-digit', minute: '2-digit' }),
+  hms: dtf({ hour: '2-digit', minute: '2-digit', second: '2-digit' }),
   hmDate: dtf({ hour: '2-digit', minute: '2-digit', day: 'numeric', month: 'short' }),
   clock: dtf({ hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }),
   day: dtf({ day: 'numeric', month: 'short' }),
   dayYear: dtf({ day: 'numeric', month: 'short', year: 'numeric' }),
   weekday: dtf({ weekday: 'short', day: 'numeric' }),
   weekdayMonth: dtf({ weekday: 'short', day: 'numeric', month: 'short' }),
+  weekdayYear: dtf({ weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }),
   monthYear: dtf({ month: 'short', year: 'numeric' }),
 };
 let regionNames = null;
@@ -116,6 +125,7 @@ function saveHash() {
   const p = new URLSearchParams();
   p.set('range', state.range);
   if (state.shift) p.set('shift', state.shift);
+  if (isCustom()) { p.set('from', state.from); p.set('to', state.to); }
   if (state.q) p.set('q', state.q);
   for (const [k, v] of Object.entries(state.filters)) p.set('f.' + k, v);
   history.replaceState(null, '', '#' + p.toString());
@@ -124,12 +134,16 @@ function loadHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   if (Object.hasOwn(RANGE_LABEL, p.get('range'))) state.range = p.get('range');
   state.shift = Math.min(MAX_SHIFT, Math.max(0, parseInt(p.get('shift') || '0', 10) || 0));
+  const from = Number(p.get('from')), to = Number(p.get('to'));
+  if (Number.isSafeInteger(from) && Number.isSafeInteger(to) && from > 0 && to > from && to - from <= MAX_DAYS * DAY_MS + HOUR_MS) {
+    state.from = from; state.to = to;
+  }
   state.q = p.get('q') || '';
   for (const [k, v] of p) if (k.startsWith('f.') && Object.hasOwn(DIM_NAME, k.slice(2))) state.filters[k.slice(2)] = v;
 }
 function query(extra) {
   const tz = -new Date().getTimezoneOffset(); // minutes east of UTC, as of now
-  const p = new URLSearchParams({ range: state.range, shift: state.shift, tz });
+  const p = new URLSearchParams(isCustom() ? { from: state.from, to: state.to, tz } : { range: state.range, shift: state.shift, tz });
   if (state.q) p.set('q', state.q);
   for (const [k, v] of Object.entries(state.filters)) p.set('f.' + k, v);
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
@@ -146,16 +160,21 @@ const api = (path, extra) => getJSON('api/' + path + '?' + query(extra), viewCtl
 
 // ---------- header, chips ----------
 function renderControls() {
-  for (const b of $('ranges').querySelectorAll('button')) {
-    b.setAttribute('aria-pressed', String(b.dataset.range === state.range));
+  for (const b of $('ranges').querySelectorAll('button[data-range]')) {
+    b.setAttribute('aria-pressed', String(!isCustom() && b.dataset.range === state.range));
   }
-  $('next').disabled = state.shift === 0;
-  $('prev').disabled = state.shift >= MAX_SHIFT;
+  $('dates').setAttribute('aria-pressed', String(isCustom()));
+  renderPaging();
   // not while it is being typed in: writing the value back would eat a space just typed
   if (document.activeElement !== $('search')) $('search').value = state.q;
   $('export').href = 'api/export.csv?' + query();
   const chips = $('chips');
   chips.replaceChildren();
+  if (isCustom()) {
+    const back = RANGE_LABEL[state.range] + (state.shift ? ', ' + state.shift + (state.shift === 1 ? ' period' : ' periods') + ' back' : '');
+    chips.append(el('button', { class: 'chip', title: 'Remove the time filter and go back to the view you came from (' + back + ')', onclick: clearCustom },
+      el('b', { text: 'Time: ' }), spanText(state.from, state.to)));
+  }
   for (const [k, v] of Object.entries(state.filters)) {
     chips.append(el('button', { class: 'chip', title: 'Remove this filter', onclick: () => { delete state.filters[k]; changed(); } },
       el('b', { text: DIM_NAME[k] + ': ' }), label(k, v)));
@@ -167,7 +186,98 @@ function renderControls() {
   $('pause').hidden = !isLive();
   $('feedTitle').textContent = isLive() ? 'Live requests' : 'Latest requests in this period';
 }
-const isLive = () => state.shift === 0 && (state.range === '30m' || state.range === '1h');
+// Earlier and Later: a range pages by whole periods, a chosen period by its own length.
+function renderPaging() {
+  const now = serverNow();
+  $('next').disabled = isCustom() ? state.to > now : state.shift === 0;
+  $('prev').disabled = isCustom() ? keptDays > 0 && state.from <= now - keptDays * DAY_MS : state.shift >= MAX_SHIFT;
+}
+const isLive = () => !isCustom() && state.shift === 0 && (state.range === '30m' || state.range === '1h');
+
+// ---------- a period chosen by its start and end ----------
+const isCustom = () => state.from > 0;
+// isOver: the numbers on show are final, so they need no more refreshing. The
+// plugin says so a few minutes after the period ends, once requests that are
+// recorded late have come in.
+const isOver = () => shownGen === state.gen && !!lastSummary.final;
+const isMidnight = (ms) => { const d = new Date(ms); return !d.getHours() && !d.getMinutes() && !d.getSeconds() && !d.getMilliseconds(); };
+// addDays moves by calendar days, so a day of 23 or 25 hours stays a whole day.
+const addDays = (ms, n) => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n).getTime(); };
+function ymd(ms) { // the value of a date input
+  const d = new Date(ms);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function parseYmd(s) {
+  const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s);
+  return m ? new Date(+m[1], m[2] - 1, +m[3]).getTime() : NaN;
+}
+// spanText names a period: whole days by their dates, anything shorter by its times.
+function spanText(from, to) {
+  if (isMidnight(from) && isMidnight(to)) {
+    const last = addDays(to, -1);
+    return last === from ? FMT.weekdayYear.format(from) : FMT.day.format(from) + ' to ' + FMT.dayYear.format(last);
+  }
+  const f = from % 60000 || to % 60000 ? FMT.hms : FMT.hm; // seconds only when it has them
+  if (addDays(from, 0) === addDays(to - 1, 0)) return FMT.weekdayYear.format(from) + ', ' + f.format(from) + ' to ' + f.format(to);
+  return FMT.day.format(from) + ', ' + f.format(from) + ' to ' + FMT.dayYear.format(to) + ', ' + f.format(to);
+}
+function setCustom(from, to) {
+  showDates(false);
+  if (from === state.from && to === state.to) return;
+  state.from = from; state.to = to; state.expanded = {};
+  changed();
+}
+function clearCustom() { state.from = state.to = 0; state.expanded = {}; changed(); }
+// moveCustom shows the period just before (-1) or after (+1) the one on show.
+function moveCustom(dir) {
+  let { from, to } = state;
+  if (isMidnight(from) && isMidnight(to)) { // whole days stay whole across a clock change
+    const days = Math.round((to - from) / DAY_MS) * dir;
+    from = addDays(from, days); to = addDays(to, days);
+  } else {
+    const span = (to - from) * dir;
+    from += span; to += span;
+  }
+  setCustom(from, to);
+}
+// The date range form. It opens with the dates of the view on show.
+function showDates(open) {
+  $('datesForm').hidden = !open;
+  $('dates').setAttribute('aria-expanded', String(open));
+  if (!open) return;
+  const now = serverNow();
+  let from = now, to = now + 1;
+  if (isCustom()) ({ from, to } = state);
+  else if (lastSummary) { from = lastSummary.from; to = Math.min(lastSummary.to, now + 1); }
+  for (const id of ['dFrom', 'dTo']) {
+    $(id).max = ymd(now);
+    $(id).min = keptDays ? ymd(now - keptDays * DAY_MS) : '';
+    $(id).setCustomValidity('');
+  }
+  $('dFrom').value = ymd(from);
+  $('dTo').value = ymd(Math.max(from, to - 1));
+  $('dFrom').focus();
+}
+function initDates() {
+  $('dates').addEventListener('click', () => showDates($('datesForm').hidden));
+  $('datesCancel').addEventListener('click', () => { showDates(false); $('dates').focus(); });
+  $('datesForm').addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { showDates(false); $('dates').focus(); } });
+  $('datesForm').addEventListener('input', () => $('dTo').setCustomValidity(''));
+  $('datesForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    let a = parseYmd($('dFrom').value), b = parseYmd($('dTo').value);
+    if (Number.isNaN(a) || Number.isNaN(b)) return;
+    if (b < a) [a, b] = [b, a];
+    const to = addDays(b, 1);
+    if (Math.round((to - a) / DAY_MS) > MAX_DAYS) {
+      $('dTo').setCustomValidity('Choose at most ' + MAX_DAYS + ' days.');
+      $('dTo').reportValidity();
+      return;
+    }
+    setCustom(a, to);
+    $('dates').focus(); // the form, and the button that had the focus, are gone
+  });
+}
 
 function setFilter(dim, value) {
   if (state.filters[dim] === value) delete state.filters[dim]; else state.filters[dim] = value;
@@ -197,7 +307,7 @@ function pct(n, total) { return total ? (100 * n / total).toFixed(n * 10 < total
 function renderTiles(d) {
   const t = d.total;
   const tiles = [];
-  if (state.shift === 0) {
+  if (!isCustom() && state.shift === 0) {
     tiles.push(['Active visitors', nf.format(d.active_ips_5m), 'client IPs, last 5 minutes']);
     tiles.push(['Requests per minute', nf.format(d.req_last_min), 'last 60 seconds']);
   }
@@ -210,13 +320,14 @@ function renderTiles(d) {
   $('tiles').replaceChildren(...tiles.map(([k, v, s]) =>
     el('div', { class: 'tile' }, el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }), el('div', { class: 's', text: s }))));
 }
-function periodName() { return state.shift ? 'selected period' : RANGE_LABEL[state.range].toLowerCase().replace(/^(day|week|month)$/, 'last $1'); }
+function periodName() { return isCustom() || state.shift ? 'selected period' : RANGE_LABEL[state.range].toLowerCase().replace(/^(day|week|month)$/, 'last $1'); }
 
 const fmtTime = (ms, withDate) => (withDate ? FMT.hmDate : FMT.hm).format(ms);
 // Daily bars are cut at today's UTC offset. Across a clock change a bar then
 // starts at 23:00 or 01:00, so a day is named by the middle of its bar.
 const dayOf = (bucketStart) => bucketStart + DAY_MS / 2;
 function renderPeriod(d) {
+  if (d.range === 'custom') { setText($('period'), ''); return; } // the Time chip names it
   const daily = d.bucket >= DAY_MS;
   const txt = daily
     ? FMT.day.format(dayOf(d.from)) + ' to ' + FMT.dayYear.format(state.shift ? d.to - DAY_MS / 2 : d.to - 1)
@@ -228,11 +339,17 @@ function renderPeriod(d) {
 function bucketLabel(d, t) {
   if (d.bucket >= DAY_MS) return FMT.weekdayMonth.format(dayOf(t));
   if (d.bucket >= HOUR_MS) return fmtTime(t, true) + ' to ' + fmtTime(t + d.bucket);
-  return fmtTime(t);
+  if (d.bucket === 60000) return fmtTime(t);
+  if (d.bucket === 1000) return FMT.hms.format(t);
+  const f = d.bucket < 60000 ? FMT.hms : FMT.hm;
+  return f.format(t) + ' to ' + f.format(t + d.bucket);
 }
+// byDays: hourly bars over several days are labelled once a day, at midnight.
+const byDays = (d) => d.range === '7d' || (d.range === 'custom' && d.bucket === HOUR_MS && d.series.length > 48);
 function axisLabel(d, t) {
   if (d.bucket >= DAY_MS) return FMT.day.format(dayOf(t));
-  if (d.range === '7d') return FMT.weekday.format(t);
+  if (d.range === '7d' || (d.range === 'custom' && d.bucket === HOUR_MS && new Date(t).getHours() === 0)) return FMT.weekday.format(t);
+  if (d.bucket < 60000) return FMT.hms.format(t);
   return fmtTime(t);
 }
 // The y axis has four steps of 1, 2 or 5 times a power of ten, so every grid
@@ -243,7 +360,14 @@ function axisStep(max) {
   for (const m of [1, 2, 5]) if (raw <= m * p) return m * p;
   return 10 * p;
 }
-const bucketName = (d) => (d.bucket >= DAY_MS ? 'day' : d.bucket >= HOUR_MS ? 'hour' : 'minute');
+function bucketName(d) {
+  if (d.bucket >= DAY_MS) return 'day';
+  if (d.bucket >= HOUR_MS) return 'hour';
+  if (d.bucket >= 60000) return d.bucket === 60000 ? 'minute' : d.bucket / 60000 + ' minutes';
+  return d.bucket === 1000 ? 'second' : d.bucket / 1000 + ' seconds';
+}
+// canZoom: a bar can be clicked to show only its time (not when it is already all that is shown).
+const canZoom = (d) => !(d.range === 'custom' && d.to - d.from <= d.bucket);
 function renderChart(d) {
   const c = $('chart');
   const W = c.clientWidth || 900, H = 220, L = 44, R = 8, T = 8, B = 22;
@@ -278,28 +402,58 @@ function renderChart(d) {
       y -= h;
       c.append(svg('rect', { class: 'c' + k, x, y: y + (h > 3 ? 1 : 0), width: bw, height: Math.max(1, h - (h > 3 ? 1 : 0)), rx: bw > 6 ? 2 : 0 }));
     }
-    const labelled = d.range === '7d' ? new Date(r[0]).getHours() === 0 : i % every === 0;
+    const labelled = byDays(d) ? new Date(r[0]).getHours() === 0 : i % every === 0;
     if (labelled) {
       const tx = svg('text', { x: L + i * step + step / 2, y: H - 6, 'text-anchor': 'middle' });
       tx.textContent = axisLabel(d, r[0]);
       c.append(tx);
     }
     // the column's hover area; the chart's own mouse handlers (initChart) read data-i
-    c.insertBefore(svg('rect', { class: 'hit', 'data-i': i, x: L + i * step, y: T, width: step, height: ph }), c.firstChild);
+    c.insertBefore(svg('rect', { class: r[0] === chartKey ? 'hit key' : 'hit', 'data-i': i, x: L + i * step, y: T, width: step, height: ph }), c.firstChild);
   });
+  if (!s.some((r) => r[0] === chartKey)) chartKey = null;
   // Keep an open popup in step with the new numbers, or close it if its
   // column is gone (the period changed).
   const cur = hover && s.find((r) => r[0] === hover.t);
+  if (cur && hover.t === chartKey) placeAtBar(hover, s.indexOf(cur)); // the bars may have moved
   chartHover = cur ? hover : null;
   if (cur) showTip(hover, d, cur); else $('tip').hidden = true;
   setText($('chartTitle'), 'Requests per ' + bucketName(d));
+  c.classList.toggle('zoom', canZoom(d));
   // the chart in words, for screen readers
   const at = totals.indexOf(peak);
   const words = 'Requests per ' + bucketName(d) + ' by outcome: ' + nf.format(d.total) + ' in total' +
-    (peak ? ', most ' + nf.format(peak) + ' at ' + bucketLabel(d, s[at][0]) : '') + '.';
+    (peak ? ', most ' + nf.format(peak) + ' at ' + bucketLabel(d, s[at][0]) : '') + '.' +
+    (s.length ? ' The arrow keys go from bar to bar' + (canZoom(d) ? '; Enter shows only the time of one.' : '.') : '');
   if (c.getAttribute('aria-label') !== words) c.setAttribute('aria-label', words);
 }
 function hideChartTip() { chartHover = null; $('tip').hidden = true; }
+let pointer = 'mouse'; // what last pointed at the chart: mouse, pen, touch or key
+let tapShown = false;  // the bar a touch pressed already had its numbers on show
+let chartKey = null;   // the start of the bar chosen with the arrow keys
+// placeAtBar puts the popup's anchor on bar i, for the keyboard.
+function placeAtBar(hover, i) {
+  const hit = $('chart').querySelector('.hit[data-i="' + i + '"]');
+  if (!hit) return;
+  const b = hit.getBoundingClientRect();
+  hover.clientX = b.left + b.width / 2;
+  hover.clientY = b.top + b.height / 3;
+}
+function markKey() {
+  for (const h of $('chart').querySelectorAll('.hit')) {
+    const r = lastSummary && lastSummary.series[+h.dataset.i];
+    h.classList.toggle('key', !!r && r[0] === chartKey);
+  }
+}
+// zoomTo shows only the time of bar r.
+function zoomTo(d, r) {
+  hideChartTip();
+  chartKey = null;
+  if (d.bucket >= DAY_MS) { // the viewer's own day, even where a clock change moved the bar
+    const day = addDays(dayOf(r[0]), 0);
+    setCustom(day, addDays(day, 1));
+  } else setCustom(r[0], r[0] + d.bucket);
+}
 function initChart() {
   const c = $('chart');
   c.addEventListener('mousemove', (ev) => {
@@ -310,6 +464,55 @@ function initChart() {
     showTip(chartHover, lastSummary, r);
   });
   c.addEventListener('mouseleave', hideChartTip);
+  // A click on a bar shows only its time. On a touch screen the first tap
+  // shows the bar's numbers and a second tap on it goes in. Whether they were
+  // on show is read when the finger goes down: some browsers open the popup
+  // on that tap and then send no click for it.
+  for (const t of ['pointerdown', 'pointermove']) c.addEventListener(t, (ev) => {
+    pointer = ev.pointerType;
+    if (t === 'pointerdown' && pointer === 'touch') {
+      const hit = ev.target.closest('.hit');
+      const r = hit && lastSummary && lastSummary.series[+hit.dataset.i];
+      tapShown = !!(r && chartHover && chartHover.t === r[0] && !$('tip').hidden);
+    }
+  });
+  c.addEventListener('click', (ev) => {
+    const hit = ev.target.closest('.hit');
+    const d = lastSummary;
+    const r = hit && d && d.series[+hit.dataset.i];
+    if (!r || !canZoom(d)) return;
+    if (pointer === 'touch' && !tapShown) {
+      chartHover = { t: r[0], clientX: ev.clientX, clientY: ev.clientY };
+      showTip(chartHover, d, r);
+      return;
+    }
+    zoomTo(d, r);
+  });
+  // The keyboard: arrow keys, Home and End choose a bar, Enter goes in.
+  c.addEventListener('keydown', (ev) => {
+    const d = lastSummary;
+    if (!d || !d.series.length || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    const s = d.series, n = s.length;
+    let i = s.findIndex((r) => r[0] === chartKey);
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      if (i < 0) return;
+      ev.preventDefault();
+      if (canZoom(d)) zoomTo(d, s[i]);
+      return;
+    }
+    if (ev.key === 'Escape') { chartKey = null; markKey(); hideChartTip(); return; }
+    const step = { ArrowLeft: -1, ArrowRight: 1, Home: -n, End: n }[ev.key];
+    if (!step) return;
+    ev.preventDefault();
+    i = i < 0 && ev.key !== 'Home' ? n - 1 : Math.min(n - 1, Math.max(0, i + step)); // from the latest bar
+    pointer = 'key';
+    chartKey = s[i][0];
+    markKey();
+    chartHover = { t: chartKey, clientX: 0, clientY: 0 };
+    placeAtBar(chartHover, i);
+    showTip(chartHover, d, s[i]);
+  });
+  c.addEventListener('blur', () => { if (chartKey !== null) { chartKey = null; markKey(); hideChartTip(); } });
   // redraw when the chart's own width changes (window, sidebar, zoom), once per frame
   const redraw = () => requestAnimationFrame(() => {
     if (lastSummary && $('chart').clientWidth !== chartWidth) draw('chart', renderChart, lastSummary);
@@ -341,6 +544,11 @@ function showTip(ev, d, r) {
     rows.push(el('div', { class: 'r' }, el('span', null, el('i', { class: 'c' + k }), OUTCOMES[k]), el('span', { text: nf.format(r[k + 1]) })));
   }
   rows.push(el('div', { class: 'r' }, el('span', { text: 'Total' }), el('span', { text: nf.format(r[1] + r[2] + r[3] + r[4]) })));
+  if (canZoom(d)) {
+    const unit = bucketName(d);
+    const how = { touch: 'Tap again to show ', key: 'Press Enter to show ' }[pointer] || 'Click to show ';
+    rows.push(el('div', { class: 'm', text: how + (/^\d/.test(unit) ? 'these ' : 'this ') + unit }));
+  }
   tip.replaceChildren(...rows);
   tip.hidden = false;
   placeTip(tip, $('chart').getBoundingClientRect(), ev.clientX, ev.clientY);
@@ -911,6 +1119,7 @@ async function loadStatus() {
   try {
     const s = await getJSON('api/status');
     const p = s.pipeline;
+    keptDays = s.config.retention_days || 0;
     const parts = ['Plugin ' + s.version + (s.zoraxy ? ' on Zoraxy ' + s.zoraxy : ''),
       nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs) + ' requests seen with headers',
       s.store.days + ' days stored (' + bytes(s.store.bytes) + '), kept ' + s.config.retention_days + ' days'];
@@ -953,13 +1162,16 @@ async function refresh() {
     const d = await api('summary', open.length ? { expand: open.join(',') } : null);
     if (gen !== state.gen) return; // the view changed meanwhile: do not draw the old one
     lastSummary = d;
+    shownGen = gen;
+    skew = d.now - Date.now();
     draw('period', renderPeriod, d);
     draw('tiles', renderTiles, d);
     draw('chart', renderChart, d);
     draw('cards', renderCards, d);
     draw('map', renderMap, d);
     $('live').className = 'live on';
-    setText($('liveText'), state.shift ? 'history' : 'live');
+    setText($('liveText'), isOver() ? 'history' : 'live');
+    renderPaging(); // a chosen period that was still going on may have ended
   } catch (e) {
     if (gen === state.gen) { // not a request that was ended because the view changed
       $('live').className = 'live off';
@@ -977,14 +1189,22 @@ function init() {
   renderControls();
   initChart();
   initFeed();
+  initDates();
   $('ranges').addEventListener('click', (ev) => {
     const r = ev.target.dataset.range;
     if (!r) return;
-    state.range = r; state.shift = 0; state.expanded = {};
+    showDates(false);
+    state.range = r; state.shift = 0; state.from = state.to = 0; state.expanded = {};
     changed();
   });
-  $('prev').addEventListener('click', () => { if (state.shift < MAX_SHIFT) { state.shift++; state.expanded = {}; changed(); } });
-  $('next').addEventListener('click', () => { if (state.shift > 0) { state.shift--; state.expanded = {}; changed(); } });
+  $('prev').addEventListener('click', () => {
+    if (isCustom()) moveCustom(-1);
+    else if (state.shift < MAX_SHIFT) { state.shift++; state.expanded = {}; changed(); }
+  });
+  $('next').addEventListener('click', () => {
+    if (isCustom()) { if (state.to <= serverNow()) moveCustom(1); }
+    else if (state.shift > 0) { state.shift--; state.expanded = {}; changed(); }
+  });
   let timer = null;
   $('search').addEventListener('input', (ev) => {
     clearTimeout(timer);
@@ -1005,14 +1225,15 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
     loadStatus();
-    if (!state.shift) { refresh(); loadFeed(); }
+    if (!isOver()) { refresh(); loadFeed(); }
   });
   refresh(); loadFeed(); loadStatus(); loadWorld();
   setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, FEED_EVERY);
   let ticks = 0;
   setInterval(() => {
-    if (document.hidden || state.shift) return; // a past period does not change
+    if (document.hidden || isOver()) return; // a past period does not change
     if (isLive()) refresh();
+    else if (isCustom() && state.to - state.from <= 2 * HOUR_MS) { refresh(); loadFeed(); } // a short period still going on
     else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // Day, Week, Month: twice a minute
   }, SUMMARY_EVERY);
   setInterval(() => { if (!document.hidden) loadStatus(); }, STATUS_EVERY);
