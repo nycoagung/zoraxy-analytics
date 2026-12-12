@@ -93,6 +93,7 @@ func main() {
 	defer stop()
 	loopDone := make(chan struct{})
 	go func() { app.loop(ctx); close(loopDone) }()
+	go store.Maintain(ctx)
 	if cfg.CityUpdate {
 		go app.city.Run(ctx)
 	}

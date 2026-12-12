@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Day, Week and Month open quickly after a restart. The hourly totals of each
+  day are now saved beside its events (`data/hours-YYYYMMDD.json.gz`) and read
+  back instead of counting every request again: about 20 times faster per
+  day in the benchmark, for under 1% more disk there. No figure on the page
+  changes: a saved file is checked against its events file, completed from it
+  when requests arrived later, and ignored when the two do not fit. The files
+  are written in the background after the update, are owner-only, go with
+  their day at `retention_days`, and can be deleted at any time.
+- The totals of a day leave memory ten minutes after the last view that used
+  them. Before, a day stayed in memory for up to a month once a Week or Month
+  view had asked for it.
+- When the disk refuses writes for so long that waiting requests are given
+  up, that day's totals are counted again from its file, so they no longer
+  include requests that Export CSV cannot show.
+- A line in a day's events file that belongs to another day (a file put there
+  by hand) no longer replaces that other day's hourly totals.
+
 - **Check `ignore_ips` and `trusted_proxies` before you update.** An entry
   there that is not an address or a CIDR (a typing mistake, a host name) now
   makes `config.json` unusable, like any other mistake in it: nothing is

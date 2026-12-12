@@ -84,41 +84,59 @@ func BenchmarkRingQuery(b *testing.B) {
 	}
 }
 
-// What the first Day, Week or Month view after a start costs per stored day:
-// the hourly totals of one day built from its file.
+// What a Day, Week or Month view costs per stored day that is not in memory.
+// Counted: the day's events file is read whole and its totals are saved,
+// which happens once per day. Saved: the totals are read back, which is what
+// every later start does.
 func BenchmarkEnsureDay(b *testing.B) {
-	const perDay = 200000
-	st, err := NewStore(b.TempDir())
-	if err != nil {
-		b.Fatal(err)
-	}
-	day := time.Now().UTC().AddDate(0, 0, -3).Truncate(24 * time.Hour).UnixMilli()
-	for i := 0; i < perDay; i++ {
-		st.Add(benchEvent(i, day+int64(i)*(dayMs/perDay)))
-	}
-	st.Flush()
-	if fi, err := os.Stat(st.path(dayOf(day))); err == nil {
-		b.SetBytes(fi.Size())
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		st.mu.Lock()
-		st.forgetDay(dayOf(day))
-		st.mu.Unlock()
-		st.ensureDay(dayOf(day))
-	}
-	b.StopTimer()
-	st.mu.Lock()
-	n := 0
-	for h := day; h < day+dayMs; h += hourMs {
-		if a := st.hours[h]; a != nil {
-			n += a.Total
+	for _, saved := range []bool{false, true} {
+		name := "Counted"
+		if saved {
+			name = "Saved"
 		}
-	}
-	st.mu.Unlock()
-	if n != perDay {
-		b.Fatalf("%d of %d events counted", n, perDay)
+		b.Run(name, func(b *testing.B) {
+			const perDay = 200000
+			st, err := NewStore(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.Close()
+			day := time.Now().UTC().AddDate(0, 0, -3).Truncate(24 * time.Hour).UnixMilli()
+			for i := 0; i < perDay; i++ {
+				st.Add(benchEvent(i, day+int64(i)*(dayMs/perDay)))
+			}
+			st.ensureDay(dayOf(day))
+			events, _ := os.Stat(st.path(dayOf(day)))
+			totals, err := os.Stat(st.savedPath(dayOf(day)))
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(events.Size())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				st.mu.Lock()
+				st.forgetDay(dayOf(day))
+				st.mu.Unlock()
+				if !saved {
+					os.Remove(st.savedPath(dayOf(day)))
+				}
+				st.ensureDay(dayOf(day))
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totals.Size())/float64(events.Size())*100, "%-of-events-file")
+			st.mu.Lock()
+			n := 0
+			for h := day; h < day+dayMs; h += hourMs {
+				if a := st.hours[h]; a != nil {
+					n += a.Total
+				}
+			}
+			st.mu.Unlock()
+			if n != perDay {
+				b.Fatalf("%d of %d events counted", n, perDay)
+			}
+		})
 	}
 }
 
