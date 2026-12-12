@@ -39,6 +39,12 @@
 - Releases are built on GitHub from the tagged commit and carry a signed
   statement of that; see "Checking a download" in the README. The build image
   is fixed by its digest.
+- A response is no longer compressed for a client that refuses gzip
+  (`Accept-Encoding: gzip;q=0`).
+- For development: the page's script is six files by subject instead of one
+  (same code, loaded in order); the table of city positions belongs to the
+  store instead of the whole program; `go.mod` names the Go release the
+  build uses.
 - For development: every push runs the tests, the build and a short fuzz;
   fuzz targets for the access log, the hook payload, the city database and
   query masking (`./build.sh fuzz`); benchmarks of the busiest paths.

@@ -161,12 +161,13 @@ func cityKey(e *Event) string {
 	return e.City + ", " + e.Reg + ", " + e.CC
 }
 
-// cityLocs remembers where each city is, for the map. The database gives
-// slightly different coordinates for different address ranges of one city;
-// the first one seen is kept. Bounded like the aggregates.
+// A cityLocTable remembers where each city is, for the map. The database
+// gives slightly different coordinates for different address ranges of one
+// city; the first one seen is kept. Bounded like the aggregates. A store has
+// one (Store.locs), filled by the aggregates it makes.
 const maxCityLocs = 20000
 
-var cityLocs = &cityLocTable{m: map[string][2]float64{}}
+func newCityLocs() *cityLocTable { return &cityLocTable{m: map[string][2]float64{}} }
 
 type cityLocTable struct {
 	mu sync.RWMutex
@@ -220,6 +221,7 @@ type Agg struct {
 	Dims  map[string]map[string]int `json:"d"`
 	scale int                       // multiplies the caps in dims
 	by    []map[string]int          // the maps of Dims in the order of dimNames, for Add
+	locs  *cityLocTable             // learns the position of each city counted; may be nil
 }
 
 func newAgg() *Agg { return newAggScaled(1) }
@@ -241,7 +243,9 @@ func (a *Agg) bump(d, v string, n int) {
 }
 
 func (a *Agg) Add(e *Event) {
-	cityLocs.note(e)
+	if a.locs != nil {
+		a.locs.note(e)
+	}
 	a.Total++
 	a.Out[e.Outcome()]++
 	if e.Dev == "bot" {
@@ -356,7 +360,8 @@ func (f *Filter) Match(e *Event) bool {
 }
 
 type Store struct {
-	dir string
+	dir  string
+	locs *cityLocTable // where the cities in its aggregates are
 
 	mu       sync.Mutex
 	ring     []*Event // what is in it is never changed, so a reader may keep it after unlocking
@@ -395,7 +400,7 @@ func NewStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	os.Chmod(dir, 0o700) // also when the folder was there already: it holds every visitor's address
-	s := &Store{dir: dir, ring: make([]*Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
+	s := &Store{dir: dir, locs: newCityLocs(), ring: make([]*Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
 		used: map[string]int64{}, skipSave: map[string]int64{},
 		loading: map[string]*[]Event{}, scans: make(chan struct{}, maxScans), exports: make(chan struct{}, 1)}
 	s.preload()
@@ -533,12 +538,19 @@ func (s *Store) push(e *Event) {
 	s.head = (s.head + 1) % ringSize
 }
 
+// newAgg returns an empty aggregate that tells the store where its cities are.
+func (s *Store) newAgg(scale int) *Agg {
+	a := newAggScaled(scale)
+	a.locs = s.locs
+	return a
+}
+
 // hourAgg returns the aggregate of the hour t falls in, creating it in m.
-func hourAgg(m map[int64]*Agg, t int64) *Agg {
+func (s *Store) hourAgg(m map[int64]*Agg, t int64) *Agg {
 	h := t - t%hourMs
 	a := m[h]
 	if a == nil {
-		a = newAgg()
+		a = s.newAgg(1)
 		m[h] = a
 	}
 	return a
@@ -569,7 +581,7 @@ func (s *Store) Add(e *Event) {
 	s.Written++
 	s.push(e)
 	if s.loaded[day] {
-		hourAgg(s.hours, e.T).Add(e)
+		s.hourAgg(s.hours, e.T).Add(e)
 	} else if buf := s.loading[day]; buf != nil {
 		*buf = append(*buf, *e)
 	}
@@ -741,7 +753,7 @@ func (s *Store) ensureDay(day string) {
 
 	// What is saved is what the file holds, so not while lines wait unwritten.
 	built, _ := s.countDay(context.Background(), day, size, len(unwritten) == 0)
-	add := func(e *Event) { hourAgg(built, e.T).Add(e) }
+	add := func(e *Event) { s.hourAgg(built, e.T).Add(e) }
 	for _, line := range bytes.Split(unwritten, []byte{'\n'}) {
 		var e Event
 		if json.Unmarshal(line, &e) == nil && e.T > 0 {
@@ -832,7 +844,7 @@ type Result struct {
 // Query aggregates [from, to). bucket is the series step in ms; offset shifts
 // bucket boundaries so that daily buckets follow the viewer's time zone.
 func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Filter) *Result {
-	res := &Result{Agg: newAggScaled(resultScale), Series: map[int64]*[4]int{}}
+	res := &Result{Agg: s.newAgg(resultScale), Series: map[int64]*[4]int{}}
 	// Long unfiltered periods are counted in whole UTC hours, each hour by the
 	// bar it starts in, which is how the hourly aggregates hold them: in a time
 	// zone on a half hour the period, and each bar, then run that half hour

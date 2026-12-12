@@ -188,7 +188,7 @@ func (s *Store) saveDay(day string, size int64, hours map[int64]*Agg) {
 		}
 		sv.Hours[at] = small
 		for k := range a.Dims["city"] {
-			if l, ok := cityLocs.get(k); ok {
+			if l, ok := s.locs.get(k); ok {
 				sv.Locs[k] = l
 			}
 		}
@@ -232,13 +232,16 @@ func (s *Store) countDay(ctx context.Context, day string, size int64, save bool)
 	var counted int64
 	if sv := s.loadSaved(day, size); sv != nil {
 		hours, counted = sv.Hours, sv.Size
-		cityLocs.fill(sv.Locs)
+		s.locs.fill(sv.Locs)
+		for _, a := range hours {
+			a.locs = s.locs
+		}
 	}
 	if size > counted {
 		// Only this day's hours: a line of another day (a file put there by
 		// hand) must not replace that day's totals.
 		start := dayStart(day)
-		readDay(ctx, s.path(day), counted, size, start, start+dayMs, nil, func(e *Event) { hourAgg(hours, e.T).Add(e) })
+		readDay(ctx, s.path(day), counted, size, start, start+dayMs, nil, func(e *Event) { s.hourAgg(hours, e.T).Add(e) })
 	}
 	if ctx.Err() != nil {
 		return nil, false

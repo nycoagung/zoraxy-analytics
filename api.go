@@ -27,7 +27,7 @@ func secure(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hd := w.Header()
 		// Everything shown comes from request data an attacker controls, so the
-		// page may run only its own script file and load nothing from elsewhere.
+		// page may run only its own script files and load nothing from elsewhere.
 		hd.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
 		hd.Set("X-Content-Type-Options", "nosniff")
 		hd.Set("Referrer-Policy", "no-referrer")
@@ -84,11 +84,29 @@ func getOnly(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// acceptsGzip reads an Accept-Encoding header: gzip must be listed, and not
+// as refused ("gzip;q=0").
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		name, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		if q, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(params)), "q="); ok {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(q), 64); err == nil && v <= 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // writeJSON compresses when the browser accepts it: the dashboard asks for a
 // summary every few seconds, all day.
 func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		json.NewEncoder(w).Encode(v)
 		return
 	}
@@ -332,7 +350,7 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	locs := map[string][2]float64{} // where the listed cities are
 	for _, c := range dm["city"].Top {
-		if l, ok := cityLocs.get(c.K); ok {
+		if l, ok := a.store.locs.get(c.K); ok {
 			locs[c.K] = l
 		}
 	}
