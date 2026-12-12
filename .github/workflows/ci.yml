@@ -31,3 +31,19 @@ jobs:
           name: fuzz-findings
           path: testdata/fuzz/
           if-no-files-found: ignore
+
+  # The image the build uses has no C compiler, which the race detector
+  # needs, so this runs on the runner's own Go of the same release.
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Tests under the race detector
+        run: go test -race ./...

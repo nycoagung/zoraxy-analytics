@@ -61,7 +61,8 @@ Needs Docker only.
 ./build.sh fuzz   # the fuzzer on each reader of outside input (FUZZTIME=30s each)
 ```
 
-Every push runs the tests, the build and a short fuzz on GitHub
+Every pull request and every push to `main` runs the tests (also under the
+race detector), the build and a short fuzz on GitHub
 (`.github/workflows/ci.yml`). `go test -run '^$' -bench . -benchmem` measures
 the paths that do the most work.
 
@@ -229,7 +230,9 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   Month open quickly after a restart. They are only a shortcut: each is
   checked against its events file, completed from it when requests arrived
   later, and counted again from it when the two do not fit. Deleting them is
-  safe. After an update from 1.6.2 or older they are written over the first
+  safe, and if you go back to 1.6.2 or older you should delete them: those
+  releases do not remove them when their day passes `retention_days`. After
+  an update from 1.6.2 or older they are written over the first
   half hour or so, or when a view first needs them, which is slow once. A
   day's totals leave memory ten minutes after the last view that used them.
 - Aggregates keep at most a fixed number of distinct values per hour (for

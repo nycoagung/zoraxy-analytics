@@ -31,8 +31,8 @@
   makes `config.json` unusable, like any other mistake in it: nothing is
   recorded and the page names the entry. Before, the entry was skipped with a
   line in Zoraxy's log, so an address meant to be left out was recorded.
-- An IPv4 address written the IPv6 way (`::ffff:10.0.0.1`) in those two lists
-  now matches; before it never did.
+- An IPv4 address or range written the IPv6 way (`::ffff:10.0.0.1`,
+  `::ffff:10.0.0.0/104`) in those two lists now matches; before it never did.
 - A stretch of the access log of more than 8 MB without a line end (a damaged
   file) is passed over instead of being read into memory whole. It counts as
   one log line not understood, and the lines after it are recorded.
@@ -45,7 +45,8 @@
   (same code, loaded in order); the table of city positions belongs to the
   store instead of the whole program; `go.mod` names the Go release the
   build uses.
-- For development: every push runs the tests, the build and a short fuzz;
+- For development: every pull request and push to `main` runs the tests
+  (also under the race detector), the build and a short fuzz;
   fuzz targets for the access log, the hook payload, the city database and
   query masking (`./build.sh fuzz`); benchmarks of the busiest paths.
 

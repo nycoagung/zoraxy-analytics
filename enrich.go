@@ -21,12 +21,15 @@ var cloudflareRanges = []string{
 	"2a06:98c0::/29", "2c0f:f248::/32",
 }
 
-// parsePrefix reads one address or CIDR. An IPv4 address written the IPv6
-// way (::ffff:10.0.0.1) is taken as the IPv4 address, which is what request
-// addresses are compared as.
+// parsePrefix reads one address or CIDR. An IPv4 address or range written the
+// IPv6 way (::ffff:10.0.0.1, ::ffff:10.0.0.0/104) is taken as the IPv4 one,
+// which is what request addresses are compared as.
 func parsePrefix(s string) (netip.Prefix, bool) {
 	s = strings.TrimSpace(s)
 	if p, err := netip.ParsePrefix(s); err == nil {
+		if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 { // a range of IPv4 addresses, written the IPv6 way
+			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+		}
 		return p.Masked(), true
 	}
 	if a, err := netip.ParseAddr(s); err == nil {

@@ -306,11 +306,14 @@ var storedAs = map[string]string{
 // decoded, which is most of what reading a file costs. It only ever rules
 // lines out; Match still decides.
 //
-// A stored line is what json.Marshal made of the event, so a value stands in
-// it exactly as json.Marshal writes it here, after its name. A quote inside a
-// value is written \", so the name and the opening quote cannot be met inside
-// another value. A value as long as the longest key may be the cut start of a
-// longer one, so its closing quote is left off.
+// A stored line is what json.Marshal made of the event, and a quote inside a
+// value is written \", so a name with its opening quote cannot be met inside
+// another value. Only a value of plain characters is looked for (plainText):
+// those stand in the line as they are, whichever release wrote it, while
+// others have been written in more than one way (an older release wrote a
+// byte that was not UTF-8 as \ufffd, this one writes the character). A value
+// as long as the longest key may be the cut start of a longer one, so its
+// closing quote is left off.
 func (f *Filter) needles() [][]byte {
 	if f == nil {
 		return nil
@@ -321,22 +324,40 @@ func (f *Filter) needles() [][]byte {
 			continue // matches events without the field
 		}
 		switch name, ok := storedAs[d]; {
-		case ok:
-			js, err := json.Marshal(v)
-			if err != nil {
-				continue
+		case ok && plainText(v):
+			n := `"` + name + `":"` + v
+			if len(v) <= maxKey-utf8.UTFMax {
+				n += `"`
 			}
-			if len(v) > maxKey-utf8.UTFMax {
-				js = js[:len(js)-1]
-			}
-			out = append(out, append([]byte(`"`+name+`":`), js...))
-		case d == "status":
+			out = append(out, []byte(n))
+		case d == "status" && digits(v):
 			out = append(out, []byte(`"s":`+v))
-		case d == "port":
+		case d == "port" && digits(v):
 			out = append(out, []byte(`"port":`+v))
 		}
 	}
 	return out
+}
+
+// plainText reports whether every JSON encoder writes s between quotes just
+// as it is: printable ASCII without the characters that are, or may be,
+// written as an escape.
+func plainText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func digits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func (f *Filter) Empty() bool { return f == nil || (len(f.Eq) == 0 && f.Q == "") }
@@ -379,6 +400,7 @@ type Store struct {
 	hours    map[int64]*Agg      // hour start (ms) -> aggregate
 	loaded   map[string]bool     // UTC day -> hours built from its file
 	used     map[string]int64    // loaded day -> when a view last asked for it
+	querying int                 // views now being answered from the hourly totals
 	skipSave map[string]int64    // day -> size of its events file when saving its totals did not work
 	saveErr  bool                // the last save of hourly totals failed
 	loading  map[string]*[]Event // day being built -> events that arrived meanwhile
@@ -692,6 +714,7 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 		if d < cut && d != s.fileDay {
 			os.Remove(s.path(d))
 			os.Remove(s.savedPath(d))
+			delete(s.skipSave, d)
 			s.forgetDay(d)
 		}
 	}
@@ -888,6 +911,9 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 	}
 	s.mu.Unlock()
 	if hours { // from the hourly aggregates rather than the files
+		s.mu.Lock()
+		s.querying++
+		s.mu.Unlock()
 		h0 := from
 		for try := 0; ; try++ {
 			missing := false
@@ -919,6 +945,7 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 			}
 		}
 		s.evictDays(h0, to)
+		s.querying--
 		s.mu.Unlock()
 		return res
 	}
