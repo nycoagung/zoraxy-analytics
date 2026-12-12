@@ -21,15 +21,29 @@ var cloudflareRanges = []string{
 	"2a06:98c0::/29", "2c0f:f248::/32",
 }
 
+// parsePrefix reads one address or CIDR. An IPv4 address written the IPv6
+// way (::ffff:10.0.0.1) is taken as the IPv4 address, which is what request
+// addresses are compared as.
+func parsePrefix(s string) (netip.Prefix, bool) {
+	s = strings.TrimSpace(s)
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Masked(), true
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen()), true
+	}
+	return netip.Prefix{}, false
+}
+
+// parsePrefixes reads an address list. loadConfig has refused a config.json
+// with an entry that cannot be read, so none is passed over here in practice.
 func parsePrefixes(list []string) []netip.Prefix {
 	var out []netip.Prefix
 	for _, s := range list {
-		s = strings.TrimSpace(s)
-		if p, err := netip.ParsePrefix(s); err == nil {
-			out = append(out, p.Masked())
-		} else if a, err := netip.ParseAddr(s); err == nil {
-			out = append(out, netip.PrefixFrom(a, a.BitLen()))
-		} else if s != "" {
+		if p, ok := parsePrefix(s); ok {
+			out = append(out, p)
+		} else if strings.TrimSpace(s) != "" {
 			logf("config: %q is not an address or CIDR, ignored", s)
 		}
 	}

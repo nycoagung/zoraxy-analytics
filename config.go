@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,6 +44,10 @@ func loadConfig(dir string) Config {
 		if err := json.Unmarshal(b, &c); err != nil {
 			c.Err = err.Error()
 		} else {
+			c.Err = badAddress("ignore_ips", c.IgnoreIPs)
+			if c.Err == "" {
+				c.Err = badAddress("trusted_proxies", c.TrustedProxies)
+			}
 			strict := json.NewDecoder(bytes.NewReader(b))
 			strict.DisallowUnknownFields()
 			if err := strict.Decode(&Config{}); err != nil {
@@ -70,4 +75,17 @@ func loadConfig(dir string) Config {
 		c.DataDir = filepath.Join(dir, c.DataDir)
 	}
 	return c
+}
+
+// badAddress names the first entry of an address list that is neither an
+// address nor a CIDR, or returns "". Such a config.json cannot be used: the
+// address the entry was meant to name would be recorded, or its headers
+// believed or not, against what the owner asked for.
+func badAddress(setting string, list []string) string {
+	for _, s := range list {
+		if _, ok := parsePrefix(s); !ok && strings.TrimSpace(s) != "" {
+			return fmt.Sprintf("%s: %q is not an address or CIDR", setting, s)
+		}
+	}
+	return ""
 }

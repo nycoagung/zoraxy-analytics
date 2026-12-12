@@ -1,13 +1,24 @@
 #!/bin/sh
 # Builds the plugin for the Zoraxy host. Needs Docker (Go itself is not required).
 #   ./build.sh            linux/amd64 and linux/arm64 into dist/
-#   ./build.sh test       run go vet and the unit tests
-# A release build runs the tests first. IMAGE is a fixed Go release so that two
-# builds of the same commit give the same files; override it to try another.
+#   ./build.sh test       run gofmt, go vet and the unit tests
+#   ./build.sh fuzz       let the fuzzer try each reader of outside input
+#                         (FUZZTIME for each, default 30s)
+# A release build runs the tests first. IMAGE is one fixed Go image, named by
+# its digest, so that two builds of the same commit give the same files and a
+# tag that is moved later cannot change what is built; override it to try
+# another.
 set -eu
 cd "$(dirname "$0")"
-IMAGE=${IMAGE:-golang:1.27.4-alpine3.24}
+IMAGE=${IMAGE:-golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280}
 run() { docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false "$@"; }
+if [ "${1:-}" = "fuzz" ]; then
+  # A failing input is written to testdata/fuzz/, where `go test` then repeats it.
+  for target in $(grep -ho '^func Fuzz[A-Za-z0-9_]*' ./*_test.go | cut -c6-); do
+    run "$IMAGE" go test -run '^$' -fuzz "^$target\$" -fuzztime "${FUZZTIME:-30s}" .
+  done
+  exit 0
+fi
 run "$IMAGE" sh -c 'test -z "$(gofmt -l .)" || { echo "gofmt needed:"; gofmt -l .; exit 1; }; go vet ./... && go test ./...'
 if [ "${1:-}" = "test" ]; then
   exit 0

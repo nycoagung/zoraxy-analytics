@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Check `ignore_ips` and `trusted_proxies` before you update.** An entry
+  there that is not an address or a CIDR (a typing mistake, a host name) now
+  makes `config.json` unusable, like any other mistake in it: nothing is
+  recorded and the page names the entry. Before, the entry was skipped with a
+  line in Zoraxy's log, so an address meant to be left out was recorded.
+- An IPv4 address written the IPv6 way (`::ffff:10.0.0.1`) in those two lists
+  now matches; before it never did.
+- A stretch of the access log of more than 8 MB without a line end (a damaged
+  file) is passed over instead of being read into memory whole. It counts as
+  one log line not understood, and the lines after it are recorded.
+- Releases are built on GitHub from the tagged commit and carry a signed
+  statement of that; see "Checking a download" in the README. The build image
+  is fixed by its digest.
+- For development: every push runs the tests, the build and a short fuzz;
+  fuzz targets for the access log, the hook payload, the city database and
+  query masking (`./build.sh fuzz`); benchmarks of the busiest paths.
+
 ## 1.6.2
 
 - **Dates** stays open after Show, so other dates can be chosen straight
