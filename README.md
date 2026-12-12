@@ -190,7 +190,10 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   [Client address](#client-address).
 - All displayed values are attacker-controlled; the page writes them as text
   only and a strict Content-Security-Policy allows no inline or outside script.
-- Data files are created with owner-only permissions in `data/`.
+- Data files are created with owner-only permissions in `data/`: one
+  `events-YYYYMMDD.jsonl` per day with every request, and beside it
+  `hours-YYYYMMDD.json.gz` with that day's hourly totals (busiest addresses,
+  paths and so on). Both go when the day passes `retention_days`.
 - The local port has no login of its own. Another user or program on the
   Zoraxy host can read the dashboard's data through it, and can post made-up
   requests to the hook. Treat the host as trusted, as Zoraxy itself does for
@@ -222,6 +225,13 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   seconds, the first is recorded alone.
 - Zoraxy shows plugins in a sandboxed frame that blocks downloads: for Export
   CSV, open the plugin page in its own tab (the page shows the address).
+- Hourly totals are saved per day (`data/hours-*.json.gz`), so Day, Week and
+  Month open quickly after a restart. They are only a shortcut: each is
+  checked against its events file, completed from it when requests arrived
+  later, and counted again from it when the two do not fit. Deleting them is
+  safe. After an update from 1.6.2 or older they are written over the first
+  half hour or so, or when a view first needs them, which is slow once. A
+  day's totals leave memory ten minutes after the last view that used them.
 - Aggregates keep at most a fixed number of distinct values per hour (for
   example 1,000 paths, 5,000 IPs), first come first kept; the rest are counted
   as "(other)". A result for a longer period holds up to eight times that.

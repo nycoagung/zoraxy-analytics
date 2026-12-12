@@ -158,6 +158,20 @@ func (t *cityLocTable) note(e *Event) {
 	t.mu.Unlock()
 }
 
+// fill adds positions read from saved totals; one already known is kept.
+func (t *cityLocTable) fill(m map[string][2]float64) {
+	if len(m) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, v := range m {
+		if _, ok := t.m[k]; !ok && len(t.m) < maxCityLocs {
+			t.m[k] = v
+		}
+	}
+}
+
 func (t *cityLocTable) get(k string) ([2]float64, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -165,12 +179,13 @@ func (t *cityLocTable) get(k string) ([2]float64, bool) {
 	return v, ok
 }
 
+// The JSON names are those of the saved hourly totals (see saved.go).
 type Agg struct {
-	Total int
-	Out   [4]int
-	Bots  int
-	Dims  map[string]map[string]int
-	scale int // multiplies the caps in dims
+	Total int                       `json:"t"`
+	Out   [4]int                    `json:"o"`
+	Bots  int                       `json:"b"`
+	Dims  map[string]map[string]int `json:"d"`
+	scale int                       // multiplies the caps in dims
 }
 
 func newAgg() *Agg { return newAggScaled(1) }
@@ -263,6 +278,9 @@ type Store struct {
 	retryAt  int64               // after a failed write, Add does not try again before this
 	hours    map[int64]*Agg      // hour start (ms) -> aggregate
 	loaded   map[string]bool     // UTC day -> hours built from its file
+	used     map[string]int64    // loaded day -> when a view last asked for it
+	skipSave map[string]int64    // day -> size of its events file when saving its totals did not work
+	saveErr  bool                // the last save of hourly totals failed
 	loading  map[string]*[]Event // day being built -> events that arrived meanwhile
 	loadMu   sync.Mutex          // one day is built at a time
 	scans    chan struct{}       // limits file scans running at once
@@ -283,6 +301,7 @@ func NewStore(dir string) (*Store, error) {
 	}
 	os.Chmod(dir, 0o700) // also when the folder was there already: it holds every visitor's address
 	s := &Store{dir: dir, ring: make([]Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
+		used: map[string]int64{}, skipSave: map[string]int64{},
 		loading: map[string]*[]Event{}, scans: make(chan struct{}, maxScans), exports: make(chan struct{}, 1)}
 	s.preload()
 	return s, nil
@@ -506,12 +525,15 @@ func (s *Store) flushLocked() error {
 
 // discardLocked gives up the unwritten lines; the marks no longer fit the
 // file. A half-written line in the file is closed when the file is next
-// opened, so the file is closed here.
+// opened, so the file is closed here. The day's hourly totals counted those
+// lines, so they are dropped too and built from the file when next needed:
+// the totals never count a request that the file does not hold.
 func (s *Store) discardLocked() {
 	s.fileSize -= int64(len(s.buf))
 	s.buf = s.buf[:0]
 	s.marks = nil
 	s.Dropped++
+	s.forgetDay(s.fileDay)
 	if s.file != nil {
 		s.file.Close()
 		s.file = nil
@@ -550,7 +572,24 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 	for _, d := range s.days() {
 		if d < cut && d != s.fileDay {
 			os.Remove(s.path(d))
+			os.Remove(s.savedPath(d))
 			s.forgetDay(d)
+		}
+	}
+	// saved totals whose events file is gone, and what a save that was cut
+	// short left behind (one still being written is younger than that)
+	saved, _ := filepath.Glob(filepath.Join(s.dir, "hours-*"))
+	for _, n := range saved {
+		if strings.HasSuffix(n, ".tmp") {
+			if fi, err := os.Stat(n); err == nil && now.Sub(fi.ModTime()) > time.Hour {
+				os.Remove(n)
+			}
+			continue
+		}
+		d := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(n), "hours-"), ".json.gz")
+		if _, err := os.Stat(s.path(d)); os.IsNotExist(err) {
+			os.Remove(n)
+			delete(s.skipSave, d)
 		}
 	}
 	old := dayOf(now.UnixMilli() - aggKeepMs)
@@ -564,14 +603,17 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 // forgetDay drops the hourly aggregates of one day. The caller holds s.mu.
 func (s *Store) forgetDay(day string) {
 	delete(s.loaded, day)
+	delete(s.used, day)
 	for h, end := dayStart(day), dayStart(day)+dayMs; h < end; h += hourMs {
 		delete(s.hours, h)
 	}
 }
 
-// ensureDay builds the hourly aggregates of one day from its file. The file is
-// read without holding the store lock: the bytes on disk at the start are
-// read, and events that arrive during the read are buffered and added after.
+// ensureDay builds the hourly aggregates of one day from its file, or from
+// the totals saved for it and the part of the file written since (countDay).
+// The files are read without holding the store lock: the bytes on disk at the
+// start are counted, and events that arrive meanwhile are buffered and added
+// after.
 func (s *Store) ensureDay(day string) {
 	s.loadMu.Lock()
 	defer s.loadMu.Unlock()
@@ -584,17 +626,15 @@ func (s *Store) ensureDay(day string) {
 	if s.flushLocked() != nil && day == s.fileDay {
 		unwritten = append(unwritten, s.buf...)
 	}
-	var size int64
-	if fi, err := os.Stat(s.path(day)); err == nil {
-		size = fi.Size()
-	}
+	size := regularSize(s.path(day))
 	var buf []Event
 	s.loading[day] = &buf
+	dropped := s.Dropped
 	s.mu.Unlock()
 
-	built := map[int64]*Agg{}
+	// What is saved is what the file holds, so not while lines wait unwritten.
+	built, _ := s.countDay(context.Background(), day, size, len(unwritten) == 0)
 	add := func(e *Event) { hourAgg(built, e.T).Add(e) }
-	readWholeDay(s.path(day), size, add)
 	for _, line := range bytes.Split(unwritten, []byte{'\n'}) {
 		var e Event
 		if json.Unmarshal(line, &e) == nil && e.T > 0 {
@@ -609,10 +649,13 @@ func (s *Store) ensureDay(day string) {
 	}
 	delete(s.loading, day)
 	s.forgetDay(day)
+	if s.Dropped != dropped {
+		return // lines counted here were given up meanwhile: the next query counts again
+	}
 	for h, a := range built {
 		s.hours[h] = a
 	}
-	s.loaded[day] = true
+	s.loaded[day], s.used[day] = true, time.Now().UnixMilli()
 }
 
 // evictDays keeps memory bounded when someone browses far back: it drops the
@@ -738,6 +781,11 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 				break
 			}
 			s.mu.Unlock()
+		}
+		for d, now := h0-h0%dayMs, time.Now().UnixMilli(); d < to; d += dayMs {
+			if day := dayOf(d); s.loaded[day] {
+				s.used[day] = now
+			}
 		}
 		for h := h0; h < to; h += hourMs {
 			if a := s.hours[h]; a != nil {
@@ -883,10 +931,15 @@ func (s *Store) recentFromFiles(ctx context.Context, from, to int64, limit int, 
 
 func (s *Store) Stats() map[string]any {
 	days := s.days()
-	var size int64
+	var size, savedSize int64
+	saved := 0
 	for _, d := range days {
 		if fi, err := os.Stat(s.path(d)); err == nil {
 			size += fi.Size()
+		}
+		if fi, err := os.Stat(s.savedPath(d)); err == nil {
+			saved++
+			savedSize += fi.Size()
 		}
 	}
 	first := ""
@@ -895,6 +948,7 @@ func (s *Store) Stats() map[string]any {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return map[string]any{"days": len(days), "first_day": first, "bytes": size,
+	return map[string]any{"days": len(days), "first_day": first, "bytes": size + savedSize,
+		"hour_files": saved, "hour_bytes": savedSize, "loaded_days": len(s.loaded),
 		"written": s.Written, "ring": s.n, "last_error": s.LastErr, "dropped_writes": s.Dropped}
 }
