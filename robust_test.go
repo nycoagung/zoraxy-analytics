@@ -393,7 +393,7 @@ func TestDamagedDayFile(t *testing.T) {
 	one := int64(len(stored(now, "/1")))
 	for off, want := range map[int64]string{0: "/1 /2 /3", 5: "/2 /3", one: "/2 /3", one + 10: "/2 /3"} {
 		got = nil
-		readDay(context.Background(), path, off, -1, 0, now+1, func(e *Event) { got = append(got, e.Path) })
+		readDay(context.Background(), path, off, -1, 0, now+1, nil, func(e *Event) { got = append(got, e.Path) })
 		if strings.Join(got, " ") != want {
 			t.Errorf("from byte %d: %v, want %s", off, got, want)
 		}

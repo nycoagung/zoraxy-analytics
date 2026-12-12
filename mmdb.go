@@ -135,8 +135,26 @@ func (m *mmdb) record(node, side int) int {
 
 // Lookup returns the decoded record for ip, or nil when the database has none.
 func (m *mmdb) Lookup(ip netip.Addr) (any, error) {
+	off, err := m.find(ip)
+	if off == 0 || err != nil {
+		return nil, err
+	}
+	return m.recordAt(off)
+}
+
+// recordAt decodes the record at a file offset that find returned.
+func (m *mmdb) recordAt(off int) (any, error) {
+	budget := mmdbBudget
+	v, _, err := m.decode(off, 0, &budget)
+	return v, err
+}
+
+// find returns the file offset of the record for ip, or 0 when the database
+// has none. Many addresses share one record, so the offset is a good key to
+// remember a decoded record by.
+func (m *mmdb) find(ip netip.Addr) (int, error) {
 	if m == nil || m.data == nil {
-		return nil, nil
+		return 0, nil
 	}
 	ip = ip.Unmap()
 	var bits []byte
@@ -151,22 +169,20 @@ func (m *mmdb) Lookup(ip netip.Addr) (any, error) {
 		a := ip.As16()
 		bits = a[:]
 	default:
-		return nil, nil
+		return 0, nil
 	}
 	node := 0
 	for i := 0; i < len(bits)*8 && node < m.nodes; i++ {
 		node = m.record(node, int(bits[i/8]>>(7-i%8))&1)
 	}
 	if node <= m.nodes { // == nodes: no data; < nodes: the tree is deeper than the address
-		return nil, nil
+		return 0, nil
 	}
 	off := node - m.nodes - 16 + m.dataStart
 	if off < m.dataStart || off >= len(m.data) {
-		return nil, errMMDB
+		return 0, errMMDB
 	}
-	budget := mmdbBudget
-	v, _, err := m.decode(off, 0, &budget)
-	return v, err
+	return off, nil
 }
 
 // decode reads one value at file offset off and returns it with the offset

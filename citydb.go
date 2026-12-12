@@ -71,6 +71,24 @@ type CityDB struct {
 	st     cityState
 	busy   bool
 	err    string
+
+	// Records already decoded, by database and place in its file. One record
+	// serves a whole address range, so most requests find theirs here.
+	// Emptied when full and when the databases are swapped.
+	cmu   sync.Mutex
+	cache map[cityRef]cityHit
+}
+
+const cityCacheMax = 8192
+
+type cityRef struct {
+	db  *mmdb
+	off int
+}
+
+type cityHit struct {
+	loc CityLoc
+	ok  bool
 }
 
 func NewCityDB(dir string) *CityDB {
@@ -115,6 +133,9 @@ func (c *CityDB) Load() {
 	c.mu.Lock()
 	old4, old6 := c.v4, c.v6
 	c.v4, c.v6, c.files = v4, v6, files
+	c.cmu.Lock()
+	c.cache = nil // its records are those of the old files
+	c.cmu.Unlock()
 	c.mu.Unlock() // no lookup is running on the old maps past this point
 	old4.Close()
 	old6.Close()
@@ -161,16 +182,30 @@ func (c *CityDB) Lookup(ip string) (loc CityLoc, ok bool) {
 	if a.Is4() && c.v4 != nil {
 		m = c.v4
 	}
-	v, err := m.Lookup(a)
-	if err != nil || v == nil {
+	off, err := m.find(a)
+	if err != nil || off == 0 {
 		return loc, false
 	}
-	rec, _ := v.(map[string]any)
-	if rec == nil {
-		return loc, false
+	ref := cityRef{m, off}
+	c.cmu.Lock()
+	hit, known := c.cache[ref]
+	c.cmu.Unlock()
+	if known {
+		return hit.loc, hit.ok
 	}
-	loc = cityFromRecord(rec)
-	return loc, loc.City != ""
+	if v, err := m.recordAt(off); err == nil {
+		if rec, _ := v.(map[string]any); rec != nil {
+			hit.loc = cityFromRecord(rec)
+			hit.ok = hit.loc.City != ""
+		}
+	}
+	c.cmu.Lock()
+	if c.cache == nil || len(c.cache) >= cityCacheMax {
+		c.cache = map[cityRef]cityHit{}
+	}
+	c.cache[ref] = hit
+	c.cmu.Unlock()
+	return hit.loc, hit.ok
 }
 
 func str(v any) string { s, _ := v.(string); return strings.TrimSpace(s) }
