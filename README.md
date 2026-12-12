@@ -58,7 +58,12 @@ Needs Docker only.
 ```sh
 ./build.sh        # tests, then dist/trafficanalytics_linux_amd64 and _arm64
 ./build.sh test   # gofmt check, go vet and the unit tests only
+./build.sh fuzz   # the fuzzer on each reader of outside input (FUZZTIME=30s each)
 ```
+
+Every push runs the tests, the build and a short fuzz on GitHub
+(`.github/workflows/ci.yml`). `go test -run '^$' -bench . -benchmem` measures
+the paths that do the most work.
 
 ## Install from the Zoraxy plugin store
 
@@ -69,8 +74,23 @@ resync and install **Traffic Analytics**:
 https://raw.githubusercontent.com/nycoagung/zoraxy-analytics/main/index.json
 ```
 
-Zoraxy does not verify downloads; compare the installed binary with
-`SHA256SUMS` in the release if you want to check it.
+Zoraxy does not verify downloads; see [Checking a download](#checking-a-download)
+if you want to check the installed binary.
+
+## Checking a download
+
+From the release after 1.6.2 on, pushing a version tag builds the binaries on
+GitHub from that commit (`.github/workflows/release.yml`) and signs a statement
+of that. With the GitHub CLI:
+
+```sh
+gh attestation verify trafficanalytics_linux_amd64 --repo nycoagung/zoraxy-analytics
+```
+
+This says the file was built by this repository's release workflow, which a
+checksum beside the download cannot. `SHA256SUMS` in the release still tells
+you the download is whole. The build is repeatable: `./build.sh` on the same
+commit gives the same two files.
 
 ## Install by hand
 
@@ -94,7 +114,9 @@ Optional `config.json` in the plugin folder (see `config.example.json`); restart
 the plugin after changing it. If the file is there but cannot be read (a typing
 mistake in the JSON, a wrong kind of value), the plugin records nothing and the
 page says so: the file may hold privacy settings that the defaults would undo.
-A setting it does not know is ignored, with a note on the page.
+The same goes for an entry of `ignore_ips` or `trusted_proxies` that is not an
+address or a CIDR. A setting it does not know is ignored, with a note on the
+page.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -180,8 +202,10 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   masked value ends at the next `&`.
 - With `mask_ips` on, the city found for the full address is still stored.
 - A request with a very long address or user agent is cut to 512 bytes per
-  field. No log line is too long or too oddly shaped to be recorded; the page
-  footer says so if Zoraxy ever writes one the plugin cannot read.
+  field. No request line is too long or too oddly shaped to be recorded; the
+  page footer says so if Zoraxy ever writes one the plugin cannot read. A
+  stretch of the log of more than 8 MB without a line end is no request (the
+  headers of one are far smaller); it is passed over and counted there too.
 
 ## Limits
 

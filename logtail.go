@@ -28,9 +28,22 @@ type tailState struct {
 	Offset  int64  `json:"offset"`
 	Head    string `json:"head,omitempty"`
 	HeadLen int    `json:"head_len,omitempty"`
+	// Skip says that Offset is inside a line that was too long to be a
+	// request (see maxLogLine): what follows, up to the next line end, is the
+	// rest of it and not a line of its own.
+	Skip bool `json:"skip,omitempty"`
 }
 
-const headBytes = 64 // a line starts with its time in microseconds, so this is enough
+const (
+	headBytes = 64 // a line starts with its time in microseconds, so this is enough
+	tailBuf   = 256 << 10
+	// The longest line read. A request line holds the host, the user agent and
+	// the URI, all of which arrive in request headers, and Go's HTTP server
+	// takes about 1 MB of those; anything longer than this is not a request
+	// (a damaged file, another program's output) and is passed over, so that
+	// it is never held in memory whole.
+	maxLogLine = 8 << 20
+)
 
 type Tailer struct {
 	dir, prefix, statePath string
@@ -138,8 +151,11 @@ func (t *Tailer) open(name string, offset int64, was *tailState) bool {
 		t.Err = err.Error()
 		return false
 	}
-	t.f, t.rd = f, bufio.NewReaderSize(f, 256*1024)
+	t.f, t.rd = f, bufio.NewReaderSize(f, tailBuf)
 	t.st = tailState{File: name, Offset: offset}
+	if was != nil && offset > 0 && offset == was.Offset {
+		t.st.Skip = was.Skip // still inside the same long line
+	}
 	t.noteHead()
 	t.Found, t.Err = true, ""
 	return true
@@ -202,7 +218,7 @@ func (t *Tailer) Poll(maxLines int) bool {
 			if name == "" {
 				// Zoraxy renames the file before it recreates it. Wait for the
 				// new one; never fall back to an older month.
-				t.st.Offset = 0
+				t.st.Offset, t.st.Skip = 0, false
 				return false
 			}
 		}
@@ -212,16 +228,11 @@ func (t *Tailer) Poll(maxLines int) bool {
 	}
 	loc, min := time.Local, t.minT()
 	for n := 0; n < maxLines; n++ {
-		line, err := t.rd.ReadString('\n')
-		if err != nil { // no complete line yet: put the partial line back
-			if len(line) > 0 {
-				t.f.Seek(t.st.Offset, io.SeekStart)
-				t.rd.Reset(t.f)
-			}
+		line, ok := t.readLine()
+		if !ok { // no complete line yet
 			t.noteHead()
 			return t.atEOF()
 		}
-		t.st.Offset += int64(len(line))
 		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
 			line = line[:len(line)-1]
 		}
@@ -244,6 +255,48 @@ func (t *Tailer) Poll(maxLines int) bool {
 	return true
 }
 
+// readLine returns the next complete line, with its line end, and moves the
+// position past it. ok is false when the file has no complete line yet; the
+// part of a line read so far is then put back for the next call. A line
+// longer than maxLogLine is passed over as it is read: the position moves on
+// through it, it counts as one line that could not be read, and the line after
+// it is returned.
+func (t *Tailer) readLine() (line string, ok bool) {
+	var acc []byte
+	for {
+		b, err := t.rd.ReadSlice('\n') // err is nil only when b ends the line
+		if t.st.Skip {
+			t.st.Offset += int64(len(b))
+			if err == nil {
+				t.st.Skip = false
+			} else if err != bufio.ErrBufferFull {
+				return "", false
+			}
+			continue
+		}
+		if err == nil && acc == nil {
+			t.st.Offset += int64(len(b))
+			return string(b), true
+		}
+		acc = append(acc, b...)
+		switch {
+		case err == nil:
+			t.st.Offset += int64(len(acc))
+			return string(acc), true
+		case err != bufio.ErrBufferFull:
+			if len(acc) > 0 {
+				t.f.Seek(t.st.Offset, io.SeekStart)
+				t.rd.Reset(t.f)
+			}
+			return "", false
+		case len(acc) > maxLogLine:
+			t.st.Offset += int64(len(acc))
+			acc, t.st.Skip = nil, true
+			t.Unparsed++
+		}
+	}
+}
+
 // atEOF handles rotation and month change. It reports whether to poll again now.
 func (t *Tailer) atEOF() bool {
 	cur := filepath.Join(t.dir, t.st.File)
@@ -264,7 +317,7 @@ func (t *Tailer) atEOF() bool {
 	}
 	if err != nil { // current file vanished and nothing newer exists yet: its successor starts at 0
 		t.close()
-		t.st.Offset = 0
+		t.st.Offset, t.st.Skip = 0, false
 	}
 	return false
 }

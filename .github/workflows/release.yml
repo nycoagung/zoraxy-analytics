@@ -1,0 +1,47 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the two binaries here, from that commit, and puts
+# them on the GitHub release of that tag with their checksums and a signed
+# statement of where they were built (see "Checking a download" in the README).
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write      # the release and its files
+      id-token: write      # signs the statement
+      attestations: write  # stores it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version in the code and in index.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -q "version *= *\"${TAG#v}\"" main.go || { echo "main.go is not at ${TAG#v}"; exit 1; }
+          test "$(grep -c "/releases/download/$TAG/" index.json)" = 2 || { echo "index.json does not point at $TAG"; exit 1; }
+          grep -q "^## ${TAG#v}\$" CHANGELOG.md || { echo "CHANGELOG.md has no section ${TAG#v}"; exit 1; }
+      - name: Test and build
+        run: ./build.sh
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/trafficanalytics_*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v v="## ${TAG#v}" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/trafficanalytics_* dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" dist/trafficanalytics_* dist/SHA256SUMS --verify-tag --title "$TAG" --notes-file notes.md
+          fi
