@@ -36,7 +36,7 @@ import (
 const (
 	savedVersion  = 1
 	savedTailLen  = 256        // bytes at the end of the counted part that are remembered
-	maxSavedBytes = 128 << 20  // one day unpacked; the limits in dims allow about 45 MB
+	maxSavedBytes = 64 << 20   // one day unpacked; the limits in dims allow about 45 MB
 	idleMs        = 10 * 60000 // a day no view has asked for this long leaves memory
 	quietMs       = 10 * 60000 // an ended day is saved once its file has been left alone this long
 	saveKeepDays  = 32         // ended days this far back are saved ahead of need
@@ -107,8 +107,17 @@ func decodeSaved(r io.Reader, day string) (*savedDay, error) {
 	}
 	var sv savedDay
 	lim := &io.LimitedReader{R: zr, N: maxSavedBytes}
-	if err := json.NewDecoder(lim).Decode(&sv); err != nil {
+	dec := json.NewDecoder(lim)
+	if err := dec.Decode(&sv); err != nil {
 		return nil, err
+	}
+	// To the end of the file: that is where its checksum is tested, and a
+	// file with more in it than a day can hold is not one of ours.
+	if _, err := io.Copy(io.Discard, io.MultiReader(dec.Buffered(), lim)); err != nil {
+		return nil, err
+	}
+	if lim.N <= 0 {
+		return nil, errSaved
 	}
 	start := dayStart(day)
 	if sv.V != savedVersion || sv.Day != day || sv.Caps != capsSig || sv.Size <= 0 || len(sv.Hours) > 24 || len(sv.Locs) > maxCityLocs {
@@ -263,6 +272,11 @@ func (s *Store) countDay(ctx context.Context, day string, size int64, save bool)
 func (s *Store) evictIdle(now int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.querying > 0 {
+		// A long view over many days builds them one after another; the
+		// first must still be there when the last is done.
+		return
+	}
 	for d := range s.loaded {
 		if now-s.used[d] > idleMs {
 			s.forgetDay(d)
