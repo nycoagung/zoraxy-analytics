@@ -1,8 +1,11 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -85,5 +88,50 @@ func TestTailerLineTooLong(t *testing.T) {
 	run()
 	if len(got) != 2 || !strings.HasPrefix(got[0], "/big") || got[1] != "/last" {
 		t.Fatalf("a long but possible line: %d events", len(got))
+	}
+}
+
+func TestAcceptsGzip(t *testing.T) {
+	for h, want := range map[string]bool{
+		"gzip": true, "gzip, deflate, br": true, "br;q=1.0, GZIP;q=0.8": true, "deflate,gzip ; q=0.001": true,
+		"": false, "br": false, "gzip;q=0": false, "deflate, gzip; Q=0.0": false, "x-gzip": false, "identity, gzipped": false,
+	} {
+		if acceptsGzip(h) != want {
+			t.Errorf("%q: want %v", h, want)
+		}
+	}
+}
+
+// The page's script is several files that share their top-level names and
+// depend on the order they are loaded in. Every one must be listed in
+// index.html, app.js (which starts the page) last, and nothing else may be.
+func TestPageLoadsEveryScript(t *testing.T) {
+	html, err := uiFS.ReadFile("ui/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	for _, m := range regexp.MustCompile(`<script([^>]*)>`).FindAllStringSubmatch(string(html), -1) {
+		src := regexp.MustCompile(`^ src="([a-z]+\.js)"$`).FindStringSubmatch(m[1])
+		if src == nil {
+			t.Fatalf("a script that is not one of the page's own files: %s", m[0])
+		}
+		listed = append(listed, src[1])
+	}
+	if len(listed) < 2 || listed[0] != "core.js" || listed[len(listed)-1] != "app.js" {
+		t.Fatalf("order: %v", listed)
+	}
+	files, _ := fs.Glob(uiFS, "ui/*.js")
+	var have []string
+	for _, f := range files {
+		have = append(have, filepath.Base(f))
+		if b, _ := uiFS.ReadFile(f); !strings.HasPrefix(string(b), "'use strict';\n") {
+			t.Errorf("%s does not start in strict mode", f)
+		}
+	}
+	sorted := append([]string(nil), listed...)
+	sort.Strings(sorted)
+	if strings.Join(sorted, " ") != strings.Join(have, " ") {
+		t.Fatalf("index.html loads %v, the folder holds %v", sorted, have)
 	}
 }

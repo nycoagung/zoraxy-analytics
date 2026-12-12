@@ -251,20 +251,29 @@ func TestSavedDayKeepsCityPositions(t *testing.T) {
 	}
 	hoursOf(st, day)
 	st.Close()
-	cityLocs.mu.Lock()
-	cityLocs.m = map[string][2]float64{} // as after a restart
-	cityLocs.mu.Unlock()
-	os.Truncate(st.path(dayOf(day)), 0) // the ring would learn them again from the file
-	st = openStore(t, dir)
 	b, _ := os.ReadFile(st.savedPath(dayOf(day)))
-	st.Close()
 	sv, err := decodeSaved(bytes.NewReader(b), dayOf(day))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cityLocs.fill(sv.Locs)
-	if l, ok := cityLocs.get("City7, Region, AU"); !ok || l != [2]float64{7.5, 100.5} {
+	if l := sv.Locs["City7, Region, AU"]; l != [2]float64{7.5, 100.5} {
+		t.Fatalf("position in the saved file: %v", l)
+	}
+	// After a restart nothing is known until a view asks. The day's events
+	// file now holds one new request, so only that line is read.
+	st = openStore(t, dir)
+	if _, ok := st.locs.get("City7, Region, AU"); ok {
+		t.Fatal("a new store already knows the city")
+	}
+	late := savedEvent(day, 0)
+	late.City, late.Lat = "Elsewhere", 1.5
+	st.Add(late)
+	hoursOf(st, day)
+	if l, ok := st.locs.get("City7, Region, AU"); !ok || l != [2]float64{7.5, 100.5} {
 		t.Fatalf("position of a saved city: %v %v", l, ok)
+	}
+	if l, ok := st.locs.get("Elsewhere, Region, AU"); !ok || l != [2]float64{1.5, 100.5} {
+		t.Fatalf("position of a city that came later: %v %v", l, ok)
 	}
 }
 

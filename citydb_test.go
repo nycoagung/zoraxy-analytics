@@ -171,7 +171,7 @@ func TestCityOnEvents(t *testing.T) {
 	if len(got) != 2 || got[0].City != "Brisbane" || got[0].Reg != "Queensland" || got[0].Lat != -27.47 || got[0].Lon != 153.03 {
 		t.Fatalf("city filter: %+v", got)
 	}
-	if l, ok := cityLocs.get("Brisbane, Queensland, AU"); !ok || l != [2]float64{-27.47, 153.03} {
+	if l, ok := st.locs.get("Brisbane, Queensland, AU"); !ok || l != [2]float64{-27.47, 153.03} {
 		t.Fatalf("city position: %v %v", l, ok)
 	}
 }
