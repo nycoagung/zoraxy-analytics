@@ -80,7 +80,7 @@ if you want to check the installed binary.
 
 ## Checking a download
 
-From the release after 1.6.2 on, pushing a version tag builds the binaries on
+From 1.7.0 on, pushing a version tag builds the binaries on
 GitHub from that commit (`.github/workflows/release.yml`) and signs a statement
 of that. With the GitHub CLI:
 

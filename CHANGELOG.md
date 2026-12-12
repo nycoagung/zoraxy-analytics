@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.7.0
 
+- **Check `ignore_ips` and `trusted_proxies` before you update.** An entry
+  there that is not an address or a CIDR (a typing mistake, a host name) now
+  makes `config.json` unusable, like any other mistake in it: nothing is
+  recorded and the page names the entry. Before, the entry was skipped with a
+  line in Zoraxy's log, so an address meant to be left out was recorded.
+- An IPv4 address or range written the IPv6 way (`::ffff:10.0.0.1`,
+  `::ffff:10.0.0.0/104`) in those two lists now matches; before it never did.
 - Day, Week and Month open quickly after a restart. The hourly totals of each
   day are now saved beside its events (`data/hours-YYYYMMDD.json.gz`) and read
   back instead of counting every request again: about 20 times faster per
@@ -26,13 +33,6 @@
 - A line in a day's events file that belongs to another day (a file put there
   by hand) no longer replaces that other day's hourly totals.
 
-- **Check `ignore_ips` and `trusted_proxies` before you update.** An entry
-  there that is not an address or a CIDR (a typing mistake, a host name) now
-  makes `config.json` unusable, like any other mistake in it: nothing is
-  recorded and the page names the entry. Before, the entry was skipped with a
-  line in Zoraxy's log, so an address meant to be left out was recorded.
-- An IPv4 address or range written the IPv6 way (`::ffff:10.0.0.1`,
-  `::ffff:10.0.0.0/104`) in those two lists now matches; before it never did.
 - A stretch of the access log of more than 8 MB without a line end (a damaged
   file) is passed over instead of being read into memory whole. It counts as
   one log line not understood, and the lines after it are recorded.
