@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 // Small user agent classifier. It is deliberately simple: the user agent is
 // client-supplied, so the result is a label, never a security decision.
@@ -45,7 +48,35 @@ var botSigs = [][2]string{
 	{"bot", "Other bot"}, {"crawler", "Other bot"}, {"spider", "Other bot"}, {"scan", "Other scanner"}, {"monitor", "Other monitor"},
 }
 
+// The same few hundred user agents make most of the requests, and looking
+// one up is far quicker than trying every signature on it again. The table
+// is emptied when full: user agents are free text, and a visitor can send
+// any number of different ones.
+const uaCacheMax = 4096
+
+var uaCache = struct {
+	sync.Mutex
+	m map[string]uaInfo
+}{m: map[string]uaInfo{}}
+
 func parseUA(ua string) uaInfo {
+	uaCache.Lock()
+	info, ok := uaCache.m[ua]
+	uaCache.Unlock()
+	if ok {
+		return info
+	}
+	info = classifyUA(ua)
+	uaCache.Lock()
+	if len(uaCache.m) >= uaCacheMax {
+		clear(uaCache.m)
+	}
+	uaCache.m[strings.Clone(ua)] = info
+	uaCache.Unlock()
+	return info
+}
+
+func classifyUA(ua string) uaInfo {
 	if strings.TrimSpace(ua) == "" {
 		return uaInfo{Dev: "bot", OS: "Unknown", Br: "(no user agent)", Bot: "(no user agent)"}
 	}

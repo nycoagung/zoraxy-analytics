@@ -163,3 +163,58 @@ func BenchmarkFilteredScan(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkParseUA(b *testing.B) {
+	uas := []string{
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+		"curl/8.9.1",
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		parseUA(uas[i%len(uas)])
+	}
+}
+
+// One city lookup, as done for every request once a city database is loaded.
+func BenchmarkCityLookup(b *testing.B) {
+	recs := map[string][]byte{}
+	for i := 0; i < 200; i++ {
+		recs[fmt.Sprintf("%d.0.0.0/8", i+1)] = mmMap("city", fmt.Sprintf("City %d", i), "state1", "Some Region", "country_code", "AU",
+			"latitude", -33.87, "longitude", 151.21, "timezone", "Australia/Sydney", "postcode", "2000")
+	}
+	m, err := newMMDB(buildMMDB(recs))
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := &CityDB{v4: m}
+	ips := make([]string, 1024)
+	for i := range ips {
+		ips[i] = fmt.Sprintf("%d.%d.3.4", i%200+1, i%250)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := c.Lookup(ips[i%len(ips)]); !ok {
+			b.Fatal("no city")
+		}
+	}
+}
+
+// The worst case around midnight UTC: every request belongs to another day
+// than the one before it, so the store changes file each time.
+func BenchmarkAddAcrossMidnight(b *testing.B) {
+	st, err := NewStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	midnight := now - now%dayMs
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		st.Add(benchEvent(i, midnight-1000+int64(i%2)*2000))
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Storage: one JSON line per request in data/events-YYYYMMDD.jsonl (UTC day),
@@ -55,6 +56,30 @@ const (
 
 var outcomeNames = [4]string{"served", "client error", "server error", "blocked"}
 
+// The dimensions in a fixed order, with their caps: counting a request goes
+// through all of them, and a slice is much quicker to walk than the map.
+var dimNames, dimCaps = func() ([]string, []int) {
+	names := make([]string, 0, len(dims))
+	for d := range dims {
+		names = append(names, d)
+	}
+	sort.Strings(names)
+	caps := make([]int, len(names))
+	for i, d := range names {
+		caps[i] = dims[d]
+	}
+	return names, caps
+}()
+
+// statusText holds the status codes as text, so that counting a request
+// does not make the same three digits again each time.
+var statusText = func() (t [1000]string) {
+	for i := range t {
+		t[i] = strconv.Itoa(i)
+	}
+	return
+}()
+
 func dimValue(e *Event, d string) string { return cut(dimRaw(e, d), maxKey) }
 
 // cut shortens s to n bytes. A shortened value is copied, so that as a map
@@ -79,6 +104,9 @@ func dimRaw(e *Event, d string) string {
 	case "city":
 		return cityKey(e)
 	case "status":
+		if e.Status >= 0 && e.Status < len(statusText) {
+			return statusText[e.Status]
+		}
 		return strconv.Itoa(e.Status)
 	case "class":
 		return e.Class
@@ -97,8 +125,13 @@ func dimRaw(e *Event, d string) string {
 	case "proto":
 		return e.Proto
 	case "port":
-		if e.Port == 0 {
+		switch e.Port {
+		case 0:
 			return ""
+		case 443:
+			return "443"
+		case 80:
+			return "80"
 		}
 		return strconv.Itoa(e.Port)
 	case "via":
@@ -186,6 +219,7 @@ type Agg struct {
 	Bots  int                       `json:"b"`
 	Dims  map[string]map[string]int `json:"d"`
 	scale int                       // multiplies the caps in dims
+	by    []map[string]int          // the maps of Dims in the order of dimNames, for Add
 }
 
 func newAgg() *Agg { return newAggScaled(1) }
@@ -213,10 +247,27 @@ func (a *Agg) Add(e *Event) {
 	if e.Dev == "bot" {
 		a.Bots++
 	}
-	for d := range dims {
-		if v := dimValue(e, d); v != "" {
-			a.bump(d, v, 1)
+	if a.by == nil { // also for an aggregate that was read from a file
+		a.by = make([]map[string]int, len(dimNames))
+		for i, d := range dimNames {
+			a.by[i] = a.Dims[d]
 		}
+	}
+	for i, d := range dimNames {
+		v := dimRaw(e, d)
+		if v == "" {
+			continue
+		}
+		if len(v) > maxKey {
+			v = cut(v, maxKey)
+		}
+		m := a.by[i]
+		n, ok := m[v]
+		if !ok && len(m) >= dimCaps[i]*a.scale {
+			v = otherLabel
+			n = m[v]
+		}
+		m[v] = n + 1
 	}
 }
 
@@ -238,6 +289,50 @@ func (a *Agg) Merge(b *Agg) {
 type Filter struct {
 	Eq map[string]string
 	Q  string
+}
+
+// The dimensions that are stored as they are, under these JSON names.
+var storedAs = map[string]string{
+	"host": "h", "ip": "ip", "cc": "cc", "method": "m", "path": "p", "class": "c", "dev": "d", "os": "os", "br": "br",
+	"bot": "bot", "ref": "ref", "proto": "pr", "sch": "sch", "via": "via", "edge": "edge", "lang": "lang", "src": "src",
+}
+
+// needles returns pieces of text that the stored line of every matching
+// event holds. A line without one of them is passed over before it is
+// decoded, which is most of what reading a file costs. It only ever rules
+// lines out; Match still decides.
+//
+// A stored line is what json.Marshal made of the event, so a value stands in
+// it exactly as json.Marshal writes it here, after its name. A quote inside a
+// value is written \", so the name and the opening quote cannot be met inside
+// another value. A value as long as the longest key may be the cut start of a
+// longer one, so its closing quote is left off.
+func (f *Filter) needles() [][]byte {
+	if f == nil {
+		return nil
+	}
+	var out [][]byte
+	for d, v := range f.Eq {
+		if v == "" {
+			continue // matches events without the field
+		}
+		switch name, ok := storedAs[d]; {
+		case ok:
+			js, err := json.Marshal(v)
+			if err != nil {
+				continue
+			}
+			if len(v) > maxKey-utf8.UTFMax {
+				js = js[:len(js)-1]
+			}
+			out = append(out, append([]byte(`"`+name+`":`), js...))
+		case d == "status":
+			out = append(out, []byte(`"s":`+v))
+		case d == "port":
+			out = append(out, []byte(`"port":`+v))
+		}
+	}
+	return out
 }
 
 func (f *Filter) Empty() bool { return f == nil || (len(f.Eq) == 0 && f.Q == "") }
@@ -264,8 +359,8 @@ type Store struct {
 	dir string
 
 	mu       sync.Mutex
-	ring     []Event
-	head     int // next write position
+	ring     []*Event // what is in it is never changed, so a reader may keep it after unlocking
+	head     int      // next write position
 	n        int
 	seq      uint64
 	floor    int64    // events older than this may be missing from the ring
@@ -300,7 +395,7 @@ func NewStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	os.Chmod(dir, 0o700) // also when the folder was there already: it holds every visitor's address
-	s := &Store{dir: dir, ring: make([]Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
+	s := &Store{dir: dir, ring: make([]*Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
 		used: map[string]int64{}, skipSave: map[string]int64{},
 		loading: map[string]*[]Event{}, scans: make(chan struct{}, maxScans), exports: make(chan struct{}, 1)}
 	s.preload()
@@ -350,10 +445,11 @@ func lineTime(b []byte) (int64, bool) {
 
 // readDay calls fn for the events of one day file whose time is in [from, to).
 // It starts at the first line that begins at or after byte off and reads up
-// to byte end (the whole file when end < 0). Lines outside the window are
-// skipped before they are decoded, which is most of the cost. It stops early
-// when ctx ends.
-func readDay(ctx context.Context, path string, off, end, from, to int64, fn func(*Event)) {
+// to byte end (the whole file when end < 0). Lines outside the window, and
+// lines without every piece of text in need (see Filter.needles), are skipped
+// before they are decoded, which is most of the cost. It stops early when
+// ctx ends.
+func readDay(ctx context.Context, path string, off, end, from, to int64, need [][]byte, fn func(*Event)) {
 	f, err := os.Open(path)
 	if err != nil {
 		return // no requests that day
@@ -379,7 +475,7 @@ func readDay(ctx context.Context, path string, off, end, from, to int64, fn func
 			}
 		}
 		if !skip && len(b) > 0 {
-			if t, ok := lineTime(b); !ok || (t >= from && t < to) {
+			if t, ok := lineTime(b); (!ok || (t >= from && t < to)) && hasAll(b, need) {
 				var e Event
 				if json.Unmarshal(b, &e) == nil && e.T >= from && e.T < to && e.T > 0 { // a torn line is skipped
 					fn(&e)
@@ -396,8 +492,17 @@ func readDay(ctx context.Context, path string, off, end, from, to int64, fn func
 	}
 }
 
+func hasAll(line []byte, need [][]byte) bool {
+	for _, n := range need {
+		if !bytes.Contains(line, n) {
+			return false
+		}
+	}
+	return true
+}
+
 func readWholeDay(path string, end int64, fn func(*Event)) {
-	readDay(context.Background(), path, 0, end, math.MinInt64, math.MaxInt64, fn)
+	readDay(context.Background(), path, 0, end, math.MinInt64, math.MaxInt64, nil, fn)
 }
 
 // preload fills the ring from the newest files so the realtime view survives a restart.
@@ -412,6 +517,7 @@ func (s *Store) preload() {
 	}
 }
 
+// push puts a copy of e in the ring, so the caller may go on using e.
 func (s *Store) push(e *Event) {
 	s.seq++
 	e.Seq = s.seq
@@ -422,7 +528,8 @@ func (s *Store) push(e *Event) {
 	} else {
 		s.n++
 	}
-	s.ring[s.head] = *e
+	c := *e
+	s.ring[s.head] = &c
 	s.head = (s.head + 1) % ringSize
 }
 
@@ -688,10 +795,10 @@ func (s *Store) scanFiles(ctx context.Context, sem chan struct{}, from, to int64
 		return
 	}
 	s.Flush()
-	stop := false
+	stop, need := false, f.needles()
 	for d := from - from%dayMs; d < to && !stop && ctx.Err() == nil; d += dayMs {
 		day := dayOf(d)
-		readDay(ctx, s.path(day), s.startOffset(day, from), -1, from, to, func(e *Event) {
+		readDay(ctx, s.path(day), s.startOffset(day, from), -1, from, to, need, func(e *Event) {
 			if !stop && f.Match(e) {
 				stop = !fn(e)
 			}
@@ -756,12 +863,15 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 	}
 	s.mu.Lock()
 	if s.ringCovers(from) {
-		s.eachRing(func(e *Event) {
+		// Counted after the lock is given back: new requests wait on it, and
+		// counting a full ring takes tens of milliseconds.
+		ring := s.ringCopy()
+		s.mu.Unlock()
+		for _, e := range ring {
 			if e.T >= from && e.T < to && f.Match(e) {
 				add(e)
 			}
-		})
-		s.mu.Unlock()
+		}
 		return res
 	}
 	s.mu.Unlock()
@@ -806,11 +916,15 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 
 func (s *Store) ringCovers(from int64) bool { return from > s.floor }
 
-func (s *Store) eachRing(fn func(*Event)) {
+// ringCopy returns the events in the ring, oldest first. The caller holds
+// s.mu, and may read the events after giving it back.
+func (s *Store) ringCopy() []*Event {
+	out := make([]*Event, 0, s.n)
 	start := (s.head - s.n + ringSize) % ringSize
-	for i := 0; i < s.n; i++ {
-		fn(&s.ring[(start+i)%ringSize])
+	if start+s.n <= ringSize {
+		return append(out, s.ring[start:start+s.n]...)
 	}
+	return append(append(out, s.ring[start:]...), s.ring[:s.head]...)
 }
 
 // Since returns ring events with a sequence number above seq, oldest first,
@@ -820,7 +934,7 @@ func (s *Store) Since(seq uint64, limit int, f *Filter) ([]Event, uint64) {
 	defer s.mu.Unlock()
 	var out []Event
 	for i := 1; i <= s.n && len(out) < limit; i++ { // newest first, stop at what the caller has
-		e := &s.ring[(s.head-i+ringSize)%ringSize]
+		e := s.ring[(s.head-i+ringSize)%ringSize]
 		if e.Seq <= seq {
 			break
 		}
@@ -846,15 +960,16 @@ func (s *Store) Scan(ctx context.Context, from, to int64, f *Filter, fn func(*Ev
 func (s *Store) Active(now int64, f *Filter) (ips5m, reqs1m int) {
 	seen := map[string]bool{}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.eachRing(func(e *Event) {
+	ring := s.ringCopy()
+	s.mu.Unlock()
+	for _, e := range ring {
 		if e.T >= now-5*60000 && f.Match(e) {
 			seen[e.IP] = true
 			if e.T >= now-60000 {
 				reqs1m++
 			}
 		}
-	})
+	}
 	return len(seen), reqs1m
 }
 
@@ -866,7 +981,7 @@ func (s *Store) Recent(ctx context.Context, from, to int64, limit int, f *Filter
 		// Newest first, stopping at the limit: this runs under the lock that
 		// new events wait on, so it must not copy the whole ring.
 		for i := 1; i <= s.n && len(out) < limit; i++ {
-			e := &s.ring[(s.head-i+ringSize)%ringSize]
+			e := s.ring[(s.head-i+ringSize)%ringSize]
 			if e.T >= from && e.T < to && f.Match(e) {
 				out = append(out, *e)
 			}
@@ -896,6 +1011,7 @@ func (s *Store) recentFromFiles(ctx context.Context, from, to int64, limit int, 
 	}
 	s.Flush()
 	var out []Event
+	need := f.needles()
 	first := from - from%dayMs
 	for d := (to - 1) - (to-1)%dayMs; d >= first && len(out) < limit && ctx.Err() == nil; d -= dayMs {
 		day := dayOf(d)
@@ -911,7 +1027,7 @@ func (s *Store) recentFromFiles(ctx context.Context, from, to int64, limit int, 
 				off = lo
 			}
 			var got []Event
-			readDay(ctx, path, off, size, from, to, func(e *Event) {
+			readDay(ctx, path, off, size, from, to, need, func(e *Event) {
 				if !f.Match(e) {
 					return
 				}

@@ -238,7 +238,7 @@ func (s *Store) countDay(ctx context.Context, day string, size int64, save bool)
 		// Only this day's hours: a line of another day (a file put there by
 		// hand) must not replace that day's totals.
 		start := dayStart(day)
-		readDay(ctx, s.path(day), counted, size, start, start+dayMs, func(e *Event) { hourAgg(hours, e.T).Add(e) })
+		readDay(ctx, s.path(day), counted, size, start, start+dayMs, nil, func(e *Event) { hourAgg(hours, e.T).Add(e) })
 	}
 	if ctx.Err() != nil {
 		return nil, false

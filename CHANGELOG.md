@@ -13,6 +13,13 @@
 - The totals of a day leave memory ten minutes after the last view that used
   them. Before, a day stayed in memory for up to a month once a Week or Month
   view had asked for it.
+- Less work per request and per view, with the same figures: recording a
+  request takes less than half the time (the user agent and the city are
+  looked up once and remembered, in tables of fixed size); a filtered Day,
+  Week or Month view reads its files about three times faster, by passing
+  over lines that cannot match before decoding them; and the Realtime summary
+  is counted in about half the time, without holding up new requests while it
+  is.
 - When the disk refuses writes for so long that waiting requests are given
   up, that day's totals are counted again from its file, so they no longer
   include requests that Export CSV cannot show.
