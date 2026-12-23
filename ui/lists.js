@@ -61,12 +61,12 @@ function renderCards(d) {
     const more = card.querySelector('.more');
     more.hidden = data.distinct <= CARD_ROWS;
     more.setAttribute('aria-expanded', String(open));
-    setText(more, open ? 'Show top ' + CARD_ROWS : data.distinct <= 200 ? 'Show all ' + nf.format(data.distinct) : 'Show top 200 of ' + nf.format(data.distinct));
+    setText(more, open ? 'Show top ' + CARD_ROWS : data.distinct <= EXPAND_ROWS ? 'Show all ' + nf.format(data.distinct) : 'Show top ' + EXPAND_ROWS + ' of ' + nf.format(data.distinct));
   }
 }
 const NEEDS_TAG = { ref: 1, port: 1, proto: 1, sch: 1, via: 1, edge: 1, lang: 1 };
 function emptyText(dim) {
-  return NEEDS_TAG[dim] ? 'No data. This needs the plugin assigned to your hosts (see the note at the bottom).' : 'No data in this period.';
+  return NEEDS_TAG[dim] ? 'No data. This needs the plugin assigned to the tag of your hosts (Plugins → Traffic Analytics).' : 'No data in this period.';
 }
 
 // ---------- request feed ----------
@@ -108,7 +108,8 @@ function toggleDetail(tr) {
   const add = (name, value, dim, raw) => {
     if (value === undefined || value === '' || value === 0) return;
     const dd = el('dd', { text: String(value) });
-    if (dim) dd.append(el('button', { text: 'filter', onclick: (ev) => { ev.stopPropagation(); setFilter(dim, raw === undefined ? String(value) : raw); } }));
+    if (dim) dd.append(el('button', { text: 'filter', 'aria-label': 'Filter by ' + name + ': ' + value,
+      onclick: (ev) => { ev.stopPropagation(); setFilter(dim, raw === undefined ? String(value) : raw); focusChips(); } }));
     dl.append(el('dt', { text: name }), dd);
   };
   add('Time', new Date(e.t).toLocaleString());
@@ -119,7 +120,7 @@ function toggleDetail(tr) {
   add('Method', e.m, 'method');
   add('Path', e.p, 'path');
   add('Query', e.q);
-  add('Status', e.s ? e.s + (STATUS_TEXT[e.s] ? ' ' + STATUS_TEXT[e.s] : '') : 'no access log line', 'status', String(e.s));
+  add('Status', e.s ? label('status', String(e.s)) : 'no access log line', 'status', String(e.s));
   add('Zoraxy rule', e.c, 'class');
   add('Client IP', e.ip, 'ip');
   add('Country', countryName(e.cc), e.cc ? 'cc' : null, e.cc);
@@ -134,9 +135,16 @@ function toggleDetail(tr) {
   add('Language', e.lang, 'lang');
   add('Referrer', e.ref ? e.ref + (e.refp || '') : '', e.ref ? 'ref' : null, e.ref);
   add('User agent', e.ua);
-  add('Data source', SRC_TEXT[e.src] || e.src);
+  add('Data source', label('src', e.src));
   if (e.odd) add('Note', 'The log line for this request was ambiguous (the URI contains a space), so method, path and user agent may have been forged by the sender.');
   tr.after(el('tr', { class: 'detail' }, el('td', { colspan: FEED_COLS }, dl)));
+}
+// feedInUse: someone is in the list (the keyboard is on a row, text is selected to copy, details are open),
+// so a refresh must not build it anew under them.
+function feedInUse(body) {
+  if (body.querySelector('tr.detail') || body.contains(document.activeElement)) return true;
+  const sel = window.getSelection();
+  return !!sel && !sel.isCollapsed && body.contains(sel.anchorNode);
 }
 async function loadFeed() {
   const body = $('feed').tBodies[0];
@@ -148,7 +156,7 @@ async function loadFeed() {
       if (state.paused) return;
       const first = state.seq === 0;
       const d = await api('live', { since: state.seq });
-      if (gen !== state.gen) return;
+      if (gen !== state.gen || state.paused) return; // paused while it was on its way: Resume asks again from here
       // the plugin restarted: its numbering began again
       if ((state.boot && d.boot && d.boot !== state.boot) || d.seq < state.seq) {
         state.boot = d.boot; state.seq = 0;
@@ -165,19 +173,33 @@ async function loadFeed() {
       }
       while (body.rows.length > FEED_ROWS) body.deleteRow(-1);
     } else {
-      // a refresh must not close the details someone is reading
-      if (body.querySelector('tr.detail')) return;
+      if (feedInUse(body)) return;
       const d = await api('events', { limit: HISTORY_ROWS });
-      if (gen !== state.gen || body.querySelector('tr.detail')) return;
-      body.replaceChildren(...d.events.map((e) => eventRow(e, false)));
+      if (gen !== state.gen || feedInUse(body)) return;
+      const shown = JSON.stringify(d.events);
+      if (shown !== feedShown || body.rows.length !== d.events.length) { // the same answer again is left as it is
+        body.replaceChildren(...d.events.map((e) => eventRow(e, false)));
+        feedShown = shown;
+      }
     }
+    feedFailed = false;
+    setText($('feedEmpty'), 'No requests in this period.');
     $('feedEmpty').hidden = body.rows.length > 0;
-  } catch (e) { /* the summary poll reports connection problems */ } finally {
+  } catch (e) {
+    // The summary poll reports connection problems, but the list of a past period is asked for only once,
+    // and can fail alone (a long search): say so, and let the tick try again.
+    if (gen === state.gen && !isLive()) {
+      feedFailed = true;
+      if (!body.rows.length) { setText($('feedEmpty'), 'The requests could not be loaded. Trying again.'); $('feedEmpty').hidden = false; }
+    }
+  } finally {
     feedBusy = false;
     if (gen !== state.gen) loadFeed(); // the view changed while this request was running
   }
 }
 let feedBusy = false;
+let feedShown = '';     // the list of a past period as it was received
+let feedFailed = false; // that list could not be loaded
 function initFeed() {
   $('feed').tBodies[0].addEventListener('click', (ev) => {
     const tr = ev.target.closest('tr.ev');

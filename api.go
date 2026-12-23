@@ -74,6 +74,21 @@ func (a *App) ownHost(h http.Handler) http.Handler {
 	})
 }
 
+// ownPage refuses a call that the browser says another site's page makes.
+// Such a page cannot read the answer, but it could still keep the plugin
+// busy counting, or hold the one export, from a browser on the proxy host.
+// The dashboard's own calls are "same-origin"; an address typed by hand is
+// "none"; a program, or an old browser, sends no such header.
+func ownPage(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s := r.Header.Get("Sec-Fetch-Site"); s != "" && s != "same-origin" && s != "none" {
+			http.Error(w, "not from the dashboard", http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func getOnly(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -135,12 +150,19 @@ const (
 	mapCountries = 300     // countries sent for the map, whatever "top" is
 	mapCities    = 200     // cities sent for the map; the page draws this many dots
 	maxExport    = 1000000 // rows in one CSV export
-	maxSniff     = 1 << 20 // bytes of one sniff payload
-	csvLatCol    = 7
-	csvLonCol    = 8
-	defaultTop   = 10
-	expandTop    = 200 // rows of a card the viewer opened
-	apiTimeout   = 60 * time.Second
+	// Bytes of one sniff payload. Zoraxy accepts about 1 MB of headers and
+	// sends them as JSON, where one byte can become six ("<" is written
+	// \u003c): a smaller limit lets a visitor grow a header until the call is
+	// refused, and so be recorded without headers.
+	maxSniff   = 8 << 20
+	csvLatCol  = 7
+	csvLonCol  = 8
+	defaultTop = 10
+	expandTop  = 200 // rows of a card the viewer opened
+	apiTimeout = 60 * time.Second
+	// An export whose reader takes nothing for this long is given up, so that
+	// it does not hold the one export for ever.
+	exportStall = 2 * time.Minute
 )
 
 var ranges = map[string]struct{ span, bucket int64 }{
@@ -196,8 +218,7 @@ func customWindow(q url.Values, now int64) (window, bool) {
 	}
 	switch {
 	case w.bucket == hourMs:
-		w.from += (hourMs - w.from%hourMs) % hourMs
-		w.to += (hourMs - w.to%hourMs) % hourMs
+		w.from, w.to = hourUp(w.from), hourUp(w.to)
 	case w.bucket == dayMs:
 		w.offset = (dayMs - from%dayMs) % dayMs
 		// Across a clock change a range of whole days is an hour longer than
@@ -378,7 +399,7 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	n := now.UnixMilli()
 	end := win.end // as counted: see Store.Query
 	if f.Empty() && win.bucket >= hourMs {
-		end += (hourMs - end%hourMs) % hourMs
+		end = hourUp(end)
 	}
 	ips5, req1 := a.store.Active(n, f)
 	_, capped := res.Agg.Dims["ip"][otherLabel] // more addresses than are counted one by one
@@ -427,12 +448,28 @@ func wire(ev []Event) []wireEvent {
 	return out
 }
 
-// csvSafe stops spreadsheet programs from running a cell as a formula.
+// csvSafe stops spreadsheet programs from running a cell as a formula. Where
+// the list separator is the semicolon, a spreadsheet also starts a cell after
+// each ";" of a value, so a formula sign there gets the same quote.
 func csvSafe(s string) string {
-	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
-		return "'" + s
+	const signs = "=+-@\t\r"
+	if s == "" {
+		return s
 	}
-	return s
+	if strings.IndexByte(signs, s[0]) >= 0 {
+		s = "'" + s
+	}
+	if strings.IndexByte(s, ';') < 0 {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		b.WriteByte(s[i])
+		if s[i] == ';' && i+1 < len(s) && strings.IndexByte(signs, s[i+1]) >= 0 {
+			b.WriteByte('\'')
+		}
+	}
+	return b.String()
 }
 
 func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
@@ -446,6 +483,9 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="zoraxy-traffic-`+name+`.csv"`)
+	rc := http.NewResponseController(w)
+	rc.SetWriteDeadline(time.Now().Add(exportStall))
+	defer rc.SetWriteDeadline(time.Time{}) // the connection may carry other requests after this one
 	cw := csv.NewWriter(w)
 	cw.Write([]string{"time", "host", "port", "client_ip", "country", "city", "region", "latitude", "longitude", "method", "path", "query", "status", "class",
 		"device", "os", "client", "bot", "referrer", "referrer_path", "protocol", "scheme", "via", "peer", "source_port",
@@ -464,7 +504,9 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 				row[j] = csvSafe(row[j])
 			}
 		}
-		rows++
+		if rows++; rows%1000 == 0 {
+			rc.SetWriteDeadline(time.Now().Add(exportStall))
+		}
 		return cw.Write(row) == nil && rows < maxExport
 	})
 	cw.Flush()
@@ -513,12 +555,15 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleSniff(w http.ResponseWriter, r *http.Request) {
 	if a.cfg.Err == "" && r.Method == http.MethodPost && r.Header.Get("X-Zoraxy-RequestID") != "" && r.Header.Get("Origin") == "" &&
 		strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		if body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSniff)); err == nil {
-			if s, err := decodeSniff(body); err == nil {
-				a.pipe.OnSniff(s)
-			} else {
-				a.pipe.BadSniff()
-			}
+		var s *sniffed
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSniff))
+		if err == nil {
+			s, err = decodeSniff(body)
+		}
+		if err == nil {
+			a.pipe.OnSniff(s)
+		} else {
+			a.pipe.BadSniff() // too long, cut short or not what Zoraxy sends
 		}
 	}
 	w.WriteHeader(http.StatusNotImplemented)
@@ -532,13 +577,13 @@ func (a *App) routes() http.Handler {
 	// A query that takes longer than apiTimeout is given up: the page would
 	// have asked again long before. The export streams and has no such limit.
 	api := func(p string, fn http.HandlerFunc) {
-		mux.Handle(uiPath+"/api/"+p, a.ownHost(secure(http.TimeoutHandler(getOnly(fn), apiTimeout, "timeout"))))
+		mux.Handle(uiPath+"/api/"+p, a.ownHost(ownPage(secure(http.TimeoutHandler(getOnly(fn), apiTimeout, "timeout")))))
 	}
 	api("summary", a.handleSummary)
 	api("live", a.handleLive)
 	api("events", a.handleEvents)
 	api("status", a.handleStatus)
-	mux.Handle(uiPath+"/api/export.csv", a.ownHost(secure(getOnly(a.handleExport))))
+	mux.Handle(uiPath+"/api/export.csv", a.ownHost(ownPage(secure(getOnly(a.handleExport)))))
 	mux.HandleFunc(sniffPath+"/", a.handleSniff)
 	mux.HandleFunc(ingressPath+"/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return mux

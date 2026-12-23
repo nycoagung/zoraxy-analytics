@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -216,5 +217,37 @@ func BenchmarkAddAcrossMidnight(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		st.Add(benchEvent(i, midnight-1000+int64(i%2)*2000))
+	}
+}
+
+// A Month view of a past month: 31 days of hourly totals added up.
+func BenchmarkMonthQuery(b *testing.B) {
+	dir := filepath.Join(b.TempDir(), "data")
+	st, err := NewStore(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	start := time.Now().UnixMilli()/dayMs*dayMs - 40*dayMs
+	for d := int64(0); d < 31; d++ {
+		for h := int64(0); h < 24; h++ {
+			for i := int64(0); i < 40; i++ {
+				st.Add(benchEvent(int(h*40+i), start+d*dayMs+h*hourMs+i*1000))
+			}
+		}
+	}
+	st.Close()
+	if st, err = NewStore(dir); err != nil { // the ring now holds the last two days only
+		b.Fatal(err)
+	}
+	defer st.Close()
+	query := func() {
+		if r := st.Query(context.Background(), start, start+31*dayMs, dayMs, 0, nil); r.Agg.Total != 31*24*40 {
+			b.Fatalf("%d requests counted", r.Agg.Total)
+		}
+	}
+	query() // brings the days into memory
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		query()
 	}
 }

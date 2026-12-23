@@ -129,7 +129,7 @@ page.
 | `mask_ips` | false | Store only /24 (IPv4) and /48 (IPv6) prefixes, and no source port |
 | `backfill` | true | Read existing log files on first start |
 | `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them, so add Cloudflare's again if you still use it. The `CF-*` headers are believed only from Cloudflare's own ranges either way. See [Client address](#client-address) |
-| `ignore_hosts`, `ignore_ips` | empty | Never recorded |
+| `ignore_hosts`, `ignore_ips` | empty | Never recorded. A host is written as its name alone: no scheme, port or path, and no `*` |
 | `cloudflare_country` | false | For requests that come through Cloudflare, take the country from Cloudflare's header instead of the built-in database. Either way the header is used when the database has no answer |
 | `city_update` | true | Download the city database and check weekly for a newer one |
 
@@ -141,7 +141,11 @@ address itself:
 - It starts from the address that connected to Zoraxy.
 - If that address is in `trusted_proxies`, the visitor is taken from
   `CF-Connecting-IP` (Cloudflare's ranges only) or else from the last entry of
-  `X-Forwarded-For` that is not itself a trusted proxy.
+  `X-Forwarded-For` that is not itself a trusted proxy. The header is read
+  from its end, over all its lines; an entry may carry a port.
+- If the trusted proxy does not name the visitor (no `X-Forwarded-For`, or an
+  entry that is not an address), the request shows the proxy's address,
+  marked "proxy (client hidden)", and gets no country.
 - No other header is used, and none from an address that is not in the list.
 
 Zoraxy's own "trust proxy headers" option is not followed here, because it
@@ -183,7 +187,8 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 - The plugin listens on 127.0.0.1 only; the page is reached through Zoraxy's
   admin login. A request that names the plugin's own port under a host name
   is refused, so a web page elsewhere that points its name at the Zoraxy host
-  cannot read the dashboard from a browser running there.
+  cannot read the dashboard from a browser running there. A call for data
+  that the browser marks as made by another site's page is refused too.
 - Cookies, Authorization and all other headers are dropped in memory and never
   written. Referrer query strings are dropped.
 - Forwarding headers (CF-Connecting-IP, X-Forwarded-For, CF-IPCountry) are used
@@ -249,7 +254,10 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   bar run that half hour late. Every request is still counted in exactly one
   bar and one period.
 - Events are written to disk about once a second and are not synced: a crash
-  of the plugin loses nothing, a power cut can lose the last seconds.
+  of the plugin loses nothing that is in the access log, a power cut can lose
+  the last seconds. Requests of a host that writes no log lines wait up to
+  five minutes in memory before they are recorded; a normal stop records
+  them, a crash loses them.
 - Stream (TCP/UDP) proxies are not HTTP requests and are not covered.
 
 Map outlines: Natural Earth (public domain), built into `ui/world.json` by

@@ -3,7 +3,7 @@ package main
 // Country lookup from the DB-IP "IP to Country Lite" database (CC BY 4.0,
 // https://db-ip.com), in the "start,end,country" CSV layout of the
 // ip-location-db project. The files are embedded; newer copies placed in
-// ./geo/ beside the binary (geoipv4.csv[.gz], geoipv6.csv[.gz]) take priority.
+// ./geo/ in the plugin folder (geoipv4.csv[.gz], geoipv6.csv[.gz]) take priority.
 
 import (
 	"bufio"
@@ -98,6 +98,9 @@ func (g *GeoDB) Load(dir string) {
 				continue
 			}
 			fn(a, b, code(strings.ToUpper(p[2])))
+		}
+		if err := sc.Err(); err != nil { // a file of your own that is cut short, or not a table at all
+			logf("geo: %s was not read to its end (%v): countries may be missing", name, err)
 		}
 	}
 	each("geoipv4.csv", func(a, b netip.Addr, c uint16) {

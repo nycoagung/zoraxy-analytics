@@ -180,14 +180,17 @@ func TestTrustedProxyChain(t *testing.T) {
 		"203.0.113.9":                          "203.0.113.9",
 		"1.1.1.1, 203.0.113.9, 10.0.0.2":       "203.0.113.9",
 		"203.0.113.9,192.0.2.1 , 10.1.2.3":     "203.0.113.9",
-		"10.0.0.1, 10.0.0.2":                   "",
+		"10.0.0.1, 10.0.0.2":                   "10.0.0.1", // a visitor inside a trusted range
+		"203.0.113.9:4711, 10.0.0.2":           "203.0.113.9",
+		"[2001:db8::9]:4711":                   "2001:db8::9",
+		"unknown, 10.0.0.2":                    "",
 		"":                                     "",
 		"203.0.113.9, junk, 10.0.0.2":          "",
 		"::ffff:203.0.113.9":                   "203.0.113.9",
 		strings.Repeat("9.9.9.9, ", 2000):      "",
 		"cut-off-entry, 203.0.113.9, 10.0.0.2": "203.0.113.9",
 	} {
-		if got := p.rightmostUntrusted(lastHops(xff)); got != want {
+		if got := p.forwardedClient(lastHops(xff)); got != want {
 			t.Errorf("X-Forwarded-For %.40q: %q, want %q", xff, got, want)
 		}
 	}
@@ -385,7 +388,7 @@ func TestDamagedDayFile(t *testing.T) {
 	st.Add(&Event{T: now, Host: "a.example", IP: "198.51.100.1", Method: "GET", Path: "/3", Status: 200})
 	st.Close()
 	var got []string
-	readWholeDay(path, -1, func(e *Event) { got = append(got, e.Path) })
+	readWholeDay(path, func(e *Event) { got = append(got, e.Path) })
 	if strings.Join(got, " ") != "/1 /2 /3" {
 		t.Fatalf("read back: %v", got)
 	}
@@ -428,7 +431,7 @@ func TestOpenErrorKeepsLines(t *testing.T) {
 	}
 	st.Close()
 	n := 0
-	readWholeDay(block, -1, func(*Event) { n++ })
+	readWholeDay(block, func(*Event) { n++ })
 	if n != 2 || st.Stats()["last_error"] != "" || st.Stats()["dropped_writes"] != uint64(0) {
 		t.Fatalf("%d lines on disk, want 2 (%v)", n, st.Stats())
 	}

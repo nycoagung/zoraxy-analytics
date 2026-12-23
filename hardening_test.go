@@ -173,7 +173,9 @@ func TestAPIHeadersAndMethods(t *testing.T) {
 }
 
 func TestCSVSafe(t *testing.T) {
-	for in, want := range map[string]string{"=1+1": "'=1+1", "-2": "'-2", "@x": "'@x", "plain": "plain", "": ""} {
+	for in, want := range map[string]string{"=1+1": "'=1+1", "-2": "'-2", "@x": "'@x", "plain": "plain", "": "",
+		// where the list separator is ";", a spreadsheet starts a cell after each one
+		"x;=cmd|' /C calc'!A0": "x;'=cmd|' /C calc'!A0", "a=1;b=2": "a=1;b=2", "=1;+2;": "'=1;'+2;", "Mozilla/5.0 (X11; Linux)": "Mozilla/5.0 (X11; Linux)"} {
 		if got := csvSafe(in); got != want {
 			t.Errorf("csvSafe(%q) = %q", in, got)
 		}
@@ -289,7 +291,7 @@ func TestWriteErrorKeepsLines(t *testing.T) {
 	}
 	st.Close()
 	n := 0
-	readWholeDay(st.path(dayOf(now)), -1, func(*Event) { n++ })
+	readWholeDay(st.path(dayOf(now)), func(*Event) { n++ })
 	if n != 2 {
 		t.Fatalf("%d lines on disk, want 2", n)
 	}

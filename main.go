@@ -97,19 +97,28 @@ func main() {
 	if cfg.CityUpdate {
 		go app.city.Run(ctx)
 	}
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		srv.Shutdown(c)
+		if srv.Shutdown(c) != nil {
+			srv.Close() // a view or an export still running: its connection goes
+		}
 	}()
 	logf("version %s listening on %s, log folder %s, data folder %s", version, srv.Addr, cfg.LogDir, cfg.DataDir)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	<-loopDone // nothing may be stored after the last checkpoint
+	// Nothing may be stored after the last checkpoint. ListenAndServe returns
+	// as soon as the shutdown begins, while a call from Zoraxy may still be
+	// on its way into the pipeline: wait for those, and for the log reader.
+	<-served
+	<-loopDone
 	app.pipe.SweepHalves(time.Now(), true)
+	app.pipe.SweepUnlogged()
 	app.checkpoint()
 	store.Close()
 }

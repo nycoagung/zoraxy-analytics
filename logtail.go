@@ -35,7 +35,8 @@ type tailState struct {
 }
 
 const (
-	headBytes = 64 // a line starts with its time in microseconds, so this is enough
+	headBytes = 64   // a line starts with its time in microseconds, so this is enough
+	maxHead   = 4096 // a saved position that claims a longer head is damaged
 	tailBuf   = 256 << 10
 	// The longest line read. A request line holds the host, the user agent and
 	// the URI, all of which arrive in request headers, and Go's HTTP server
@@ -51,6 +52,15 @@ type Tailer struct {
 	minT                   func() int64 // lines older than this are skipped
 	onLine                 func(e *Event, rawURI string)
 
+	loc   *time.Location // the zone the log's times are written in
+	lastT int64          // time of the line before, in the file being read
+	live  bool           // the end of the file was reached: what comes now was just written
+	clock struct {       // whether the clocks change near an hour of the log (see lineTime)
+		hour  int64
+		near  bool
+		again bool // the lines being read are from the second time round
+	}
+
 	st       tailState
 	saved    tailState
 	saveErr  bool
@@ -63,11 +73,11 @@ type Tailer struct {
 }
 
 func NewTailer(cfg Config, onLine func(*Event, string)) *Tailer {
-	t := &Tailer{dir: cfg.LogDir, prefix: cfg.LogPrefix, backfill: cfg.Backfill, onLine: onLine,
+	t := &Tailer{dir: cfg.LogDir, prefix: cfg.LogPrefix, backfill: cfg.Backfill, onLine: onLine, loc: time.Local,
 		statePath: filepath.Join(cfg.DataDir, "state.json")}
 	t.minT = func() int64 { return time.Now().AddDate(0, 0, -cfg.RetentionDays).UnixMilli() }
 	if b, err := os.ReadFile(t.statePath); err == nil {
-		if err := json.Unmarshal(b, &t.st); err != nil || t.st.File == "" || t.st.Offset < 0 {
+		if err := json.Unmarshal(b, &t.st); err != nil || t.st.File == "" || t.st.Offset < 0 || t.st.HeadLen < 0 || t.st.HeadLen > maxHead {
 			// Reading every file again would store each request twice, so only
 			// new lines are read from here on.
 			logf("%s is damaged: reading continues at the end of the access log", t.statePath)
@@ -152,6 +162,7 @@ func (t *Tailer) open(name string, offset int64, was *tailState) bool {
 		return false
 	}
 	t.f, t.rd = f, bufio.NewReaderSize(f, tailBuf)
+	t.lastT, t.live, t.clock.again = 0, false, false
 	t.st = tailState{File: name, Offset: offset}
 	if was != nil && offset > 0 && offset == was.Offset {
 		t.st.Skip = was.Skip // still inside the same long line
@@ -226,23 +237,25 @@ func (t *Tailer) Poll(maxLines int) bool {
 			return false
 		}
 	}
-	loc, min := time.Local, t.minT()
+	min := t.minT()
 	for n := 0; n < maxLines; n++ {
 		line, ok := t.readLine()
 		if !ok { // no complete line yet
 			t.noteHead()
+			t.live = true
 			return t.atEOF()
 		}
 		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
 			line = line[:len(line)-1]
 		}
-		e := parseLogLine(line, loc)
+		e := parseLogLine(line, t.loc)
 		if e == nil {
 			if strings.Contains(line, accessTag) {
 				t.Unparsed++
 			}
 			continue
 		}
+		e.T = t.lineTime(e.T)
 		if e.T >= min {
 			uri := e.Path
 			if e.Query != "" {
@@ -253,6 +266,55 @@ func (t *Tailer) Poll(maxLines int) bool {
 	}
 	t.noteHead()
 	return true
+}
+
+// lineTime settles the time of a line in the hour that comes twice when the
+// clocks go back. The log gives the time of day without saying which of the
+// two it is, and read alone it is an hour wrong for one of them: those
+// requests would stand in the wrong hour, and none of them would be joined
+// with its headers. ms is one of the two moments; the answer is the one that
+// fits: not in the future, not before the line above, and for a line that was
+// only just written the one that is now.
+func (t *Tailer) lineTime(ms int64) int64 {
+	const slack = 5000 // lines are written at the end of a request, not quite in order
+	if h := ms - ms%hourMs; h != t.clock.hour {
+		at := func(ms int64) int { _, off := time.UnixMilli(ms).In(t.loc).Zone(); return off }
+		t.clock.hour, t.clock.near = h, at(h-3*hourMs) != at(h+4*hourMs)
+	}
+	if !t.clock.near {
+		t.clock.again = false
+		if ms > t.lastT {
+			t.lastT = ms
+		}
+		return ms
+	}
+	first, second := ms, ms
+	at := time.UnixMilli(ms).In(t.loc)
+	_, off := at.Zone()
+	for _, d := range []time.Duration{-3 * time.Hour, 3 * time.Hour} {
+		// the same time of day under the offset in force on the other side of the change
+		if _, o := at.Add(d).Zone(); o != off {
+			twin := ms + int64(off-o)*1000
+			if _, back := time.UnixMilli(twin).In(t.loc).Zone(); back == o {
+				first, second = min(ms, twin), max(ms, twin)
+			}
+		}
+	}
+	now := time.Now().UnixMilli()
+	switch {
+	case first == second:
+		ms = first
+	case second > now+slack:
+		ms = first
+	case t.clock.again, t.lastT > 0 && first < t.lastT-slack, t.live && now-second < 60000:
+		ms, t.clock.again = second, true
+	default:
+		ms = first
+	}
+	if ms > t.lastT {
+		t.lastT = ms
+	}
+	return ms
 }
 
 // readLine returns the next complete line, with its line end, and moves the
@@ -301,7 +363,14 @@ func (t *Tailer) readLine() (line string, ok bool) {
 func (t *Tailer) atEOF() bool {
 	cur := filepath.Join(t.dir, t.st.File)
 	fi, err := os.Stat(cur)
-	hi, _ := t.f.Stat()
+	hi, herr := t.f.Stat()
+	if err == nil && herr != nil {
+		// The open file can no longer be asked about (a share that went away
+		// and came back). That does not make it a new file: reading goes on
+		// where it was, unless the file begins differently now.
+		st := t.st
+		return t.open(st.File, st.Offset, &st)
+	}
 	if err == nil && hi != nil && os.SameFile(fi, hi) {
 		if fi.Size() < t.st.Offset { // truncated in place
 			return t.open(t.st.File, 0, nil)

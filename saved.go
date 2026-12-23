@@ -120,7 +120,7 @@ func decodeSaved(r io.Reader, day string) (*savedDay, error) {
 		return nil, errSaved
 	}
 	start := dayStart(day)
-	if sv.V != savedVersion || sv.Day != day || sv.Caps != capsSig || sv.Size <= 0 || len(sv.Hours) > 24 || len(sv.Locs) > maxCityLocs {
+	if sv.V != savedVersion || sv.Day != day || sv.Caps != capsSig || sv.Size <= 0 || sv.Hours == nil || len(sv.Hours) > 24 || len(sv.Locs) > maxCityLocs {
 		return nil, errSaved
 	}
 	for at, a := range sv.Hours {

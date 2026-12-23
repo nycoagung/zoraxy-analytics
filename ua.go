@@ -88,12 +88,14 @@ func classifyUA(ua string) uaInfo {
 	}
 	info := uaInfo{OS: uaOS(l), Br: uaBrowser(l)}
 	switch {
+	// before the tablets: a television with Android says "Android" and not "Mobile", as a tablet does
+	case strings.Contains(l, "smart-tv") || strings.Contains(l, "smarttv") || strings.Contains(l, "bravia") ||
+		strings.Contains(l, "appletv") || strings.Contains(l, "crkey") || strings.Contains(l, "tizen") || strings.Contains(l, "web0s") ||
+		strings.Contains(l, "android tv") || strings.Contains(l, "googletv") || strings.Contains(l, "; aft"):
+		info.Dev = "tv"
 	case strings.Contains(l, "ipad") || strings.Contains(l, "tablet") ||
 		(strings.Contains(l, "android") && !strings.Contains(l, "mobile")):
 		info.Dev = "tablet"
-	case strings.Contains(l, "smart-tv") || strings.Contains(l, "smarttv") || strings.Contains(l, "bravia") ||
-		strings.Contains(l, "appletv") || strings.Contains(l, "crkey") || strings.Contains(l, "tizen") || strings.Contains(l, "web0s"):
-		info.Dev = "tv"
 	case strings.Contains(l, "mobi") || strings.Contains(l, "iphone") || strings.Contains(l, "ipod") || strings.Contains(l, "android"):
 		info.Dev = "mobile"
 	case strings.HasPrefix(l, "mozilla/") || strings.HasPrefix(l, "opera/"):
@@ -115,13 +117,15 @@ func uaOS(l string) string {
 	switch {
 	case strings.Contains(l, "windows phone"):
 		return "Windows Phone"
-	case strings.Contains(l, "windows"):
+	case strings.Contains(l, "windows") ||
+		// parts of Windows that do not name it: a mapped WebDAV share, certificate checks, background transfers
+		strings.Contains(l, "microsoft-webdav") || strings.Contains(l, "microsoft-cryptoapi") || strings.Contains(l, "microsoft bits"):
 		return "Windows"
 	case strings.Contains(l, "iphone") || strings.Contains(l, "ipad") || strings.Contains(l, "ipod"):
 		return "iOS"
 	case strings.Contains(l, "android"):
 		return "Android"
-	case strings.Contains(l, "cros"):
+	case strings.Contains(l, "cros "): // "CrOS x86_64"; without the space it is also in "Microsoft"
 		return "ChromeOS"
 	case strings.Contains(l, "mac os x") || strings.Contains(l, "macintosh"):
 		return "macOS"
