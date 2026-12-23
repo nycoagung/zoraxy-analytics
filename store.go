@@ -19,15 +19,19 @@ import (
 
 // Storage: one JSON line per request in data/events-YYYYMMDD.jsonl (UTC day),
 // a ring of recent events for the realtime view, and per-hour aggregates that
-// are built from the files on first use and then kept current.
+// are built on first use (from the day's file, or from the totals saved
+// beside it: see saved.go), kept current while they are in memory, and
+// dropped again when no view has asked for them for a while.
 
 const (
 	ringSize   = 50000
 	hourMs     = int64(3600 * 1000)
 	dayMs      = 24 * hourMs
-	aggKeepMs  = 32 * dayMs
 	otherLabel = "(other)"
 )
+
+// hourUp returns t, or the start of the next hour when t is inside one.
+func hourUp(t int64) int64 { return t + (hourMs-t%hourMs)%hourMs }
 
 // dimension name -> cap on distinct values per aggregate
 // (per hour while building, and for a whole query result). Values past the cap
@@ -70,6 +74,8 @@ var dimNames, dimCaps = func() ([]string, []int) {
 	}
 	return names, caps
 }()
+
+var cityDim = sort.SearchStrings(dimNames, "city") // its place in dimNames
 
 // statusText holds the status codes as text, so that counting a request
 // does not make the same three digits again each time.
@@ -174,11 +180,11 @@ type cityLocTable struct {
 	m  map[string][2]float64
 }
 
-func (t *cityLocTable) note(e *Event) {
-	if e.City == "" || (e.Lat == 0 && e.Lon == 0) {
+// note remembers where the city counted under k is; 0, 0 means not known.
+func (t *cityLocTable) note(k string, lat, lon float64) {
+	if lat == 0 && lon == 0 {
 		return
 	}
-	k := cut(cityKey(e), maxKey)
 	t.mu.RLock()
 	_, ok := t.m[k]
 	t.mu.RUnlock()
@@ -187,7 +193,7 @@ func (t *cityLocTable) note(e *Event) {
 	}
 	t.mu.Lock()
 	if len(t.m) < maxCityLocs {
-		t.m[k] = [2]float64{e.Lat, e.Lon}
+		t.m[k] = [2]float64{lat, lon}
 	}
 	t.mu.Unlock()
 }
@@ -234,18 +240,7 @@ func newAggScaled(scale int) *Agg {
 	return a
 }
 
-func (a *Agg) bump(d, v string, n int) {
-	m := a.Dims[d]
-	if _, ok := m[v]; !ok && len(m) >= dims[d]*a.scale {
-		v = otherLabel
-	}
-	m[v] += n
-}
-
 func (a *Agg) Add(e *Event) {
-	if a.locs != nil {
-		a.locs.note(e)
-	}
 	a.Total++
 	a.Out[e.Outcome()]++
 	if e.Dev == "bot" {
@@ -265,6 +260,9 @@ func (a *Agg) Add(e *Event) {
 		if len(v) > maxKey {
 			v = cut(v, maxKey)
 		}
+		if i == cityDim && a.locs != nil {
+			a.locs.note(v, e.Lat, e.Lon)
+		}
 		m := a.by[i]
 		n, ok := m[v]
 		if !ok && len(m) >= dimCaps[i]*a.scale {
@@ -282,8 +280,32 @@ func (a *Agg) Merge(b *Agg) {
 		a.Out[i] += b.Out[i]
 	}
 	for d, m := range b.Dims {
-		for v, n := range m {
-			a.bump(d, v, n)
+		dst, limit := a.Dims[d], dims[d]*a.scale
+		if len(dst)+len(m) <= limit { // the cap is out of reach
+			for v, n := range m {
+				dst[v] += n
+			}
+			continue
+		}
+		// Some of these values may no longer get a row of their own. The
+		// biggest go first, and so the same ones each time: in the order a map
+		// gives them, the end of a long card would change at every refresh.
+		vals := make([]string, 0, len(m))
+		for v := range m {
+			vals = append(vals, v)
+		}
+		sort.Slice(vals, func(i, j int) bool {
+			if m[vals[i]] != m[vals[j]] {
+				return m[vals[i]] > m[vals[j]]
+			}
+			return vals[i] < vals[j]
+		})
+		for _, v := range vals {
+			n := m[v]
+			if _, ok := dst[v]; !ok && len(dst) >= limit {
+				v = otherLabel
+			}
+			dst[v] += n
 		}
 	}
 }
@@ -392,6 +414,7 @@ type Store struct {
 	floor    int64    // events older than this may be missing from the ring
 	file     *os.File // nil while the file of fileDay could not be opened
 	fileDay  string
+	fileFrom int64  // first millisecond of fileDay
 	fileSize int64  // bytes in the file of fileDay, counting buf
 	buf      []byte // lines of fileDay not yet written
 	marks    []mark // for the file of fileDay
@@ -528,8 +551,8 @@ func hasAll(line []byte, need [][]byte) bool {
 	return true
 }
 
-func readWholeDay(path string, end int64, fn func(*Event)) {
-	readDay(context.Background(), path, 0, end, math.MinInt64, math.MaxInt64, nil, fn)
+func readWholeDay(path string, fn func(*Event)) {
+	readDay(context.Background(), path, 0, -1, math.MinInt64, math.MaxInt64, nil, fn)
 }
 
 // preload fills the ring from the newest files so the realtime view survives a restart.
@@ -540,7 +563,7 @@ func (s *Store) preload() {
 		s.floor = dayStart(days[0]) - 1
 	}
 	for _, d := range days {
-		readWholeDay(s.path(d), -1, func(e *Event) { s.push(e) })
+		readWholeDay(s.path(d), func(e *Event) { s.push(e) })
 	}
 }
 
@@ -583,11 +606,14 @@ func (s *Store) Add(e *Event) {
 	line, _ := json.Marshal(e)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	day := dayOf(e.T)
+	day := s.fileDay // nearly always: naming the day anew costs more than the rest of this
+	if day == "" || e.T < s.fileFrom || e.T >= s.fileFrom+dayMs {
+		day = dayOf(e.T)
+	}
 	now := time.Now().UnixMilli()
 	if s.fileDay != day {
 		s.closeFile()
-		s.fileDay, s.fileSize, s.marks, s.lastMark = day, 0, nil, 0
+		s.fileDay, s.fileFrom, s.fileSize, s.marks, s.lastMark = day, dayStart(day), 0, nil, 0
 		if err := s.openLocked(); err != nil {
 			s.LastErr, s.retryAt = err.Error(), now+retryMs // the event waits in buf for the next try
 		}
@@ -705,7 +731,7 @@ func (s *Store) Close() {
 	s.closeFile()
 }
 
-// Prune deletes files older than the retention and forgets old aggregates.
+// Prune deletes files older than the retention, with their aggregates.
 func (s *Store) Prune(retentionDays int, now time.Time) {
 	cut := now.UTC().AddDate(0, 0, -retentionDays).Format(dayFmt)
 	s.mu.Lock()
@@ -732,12 +758,6 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 		if _, err := os.Stat(s.path(d)); os.IsNotExist(err) {
 			os.Remove(n)
 			delete(s.skipSave, d)
-		}
-	}
-	old := dayOf(now.UnixMilli() - aggKeepMs)
-	for d := range s.loaded {
-		if d < old {
-			s.forgetDay(d)
 		}
 	}
 }
@@ -876,8 +896,7 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 	// both count the hour they share.
 	hours := f.Empty() && bucket >= hourMs
 	if hours {
-		from += (hourMs - from%hourMs) % hourMs
-		to += (hourMs - to%hourMs) % hourMs
+		from, to = hourUp(from), hourUp(to)
 	}
 	slot := func(t int64) *[4]int {
 		if hours {
@@ -914,37 +933,39 @@ func (s *Store) Query(ctx context.Context, from, to, bucket, offset int64, f *Fi
 		s.mu.Lock()
 		s.querying++
 		s.mu.Unlock()
-		h0 := from
-		for try := 0; ; try++ {
-			missing := false
-			for d := h0 - h0%dayMs; d < to && ctx.Err() == nil; d += dayMs {
+		day0 := from - from%dayMs
+		for whole := false; !whole && ctx.Err() == nil; {
+			for d := day0; d < to && ctx.Err() == nil; d += dayMs {
 				s.ensureDay(dayOf(d))
 			}
-			s.mu.Lock()
-			// another query or the hourly clean-up may have dropped a day again
-			for d := h0 - h0%dayMs; d < to && !missing; d += dayMs {
-				missing = !s.loaded[dayOf(d)]
-			}
-			if !missing || try == 2 || ctx.Err() != nil {
-				break
-			}
-			s.mu.Unlock()
-		}
-		for d, now := h0-h0%dayMs, time.Now().UnixMilli(); d < to; d += dayMs {
-			if day := dayOf(d); s.loaded[day] {
-				s.used[day] = now
-			}
-		}
-		for h := h0; h < to; h += hourMs {
-			if a := s.hours[h]; a != nil {
-				res.Agg.Merge(a)
-				p := slot(h)
-				for i := range p {
-					p[i] += a.Out[i]
+			// Added up one day at a time, so that new requests never wait on the
+			// lock for a whole month. Another view, or lines the disk never took,
+			// may have dropped a day again meanwhile. Then all of it is counted
+			// anew: an answer without that day would be too low and not say so.
+			res.Agg, res.Series = s.newAgg(resultScale), map[int64]*[4]int{}
+			whole = true
+			for d := day0; d < to && whole; d += dayMs {
+				day := dayOf(d)
+				s.mu.Lock()
+				if whole = s.loaded[day]; whole {
+					s.used[day] = time.Now().UnixMilli()
+					for h := max(d, from); h < min(d+dayMs, to); h += hourMs {
+						if a := s.hours[h]; a != nil {
+							res.Agg.Merge(a)
+							p := slot(h)
+							for i := range p {
+								p[i] += a.Out[i]
+							}
+						}
+					}
 				}
+				s.mu.Unlock()
 			}
 		}
-		s.evictDays(h0, to)
+		s.mu.Lock()
+		if ctx.Err() == nil { // a view that was given up must not cost another one its days
+			s.evictDays(from, to)
+		}
 		s.querying--
 		s.mu.Unlock()
 		return res
@@ -969,12 +990,28 @@ func (s *Store) ringCopy() []*Event {
 // Since returns ring events with a sequence number above seq, oldest first,
 // at most limit (the newest ones), and the current sequence number.
 func (s *Store) Since(seq uint64, limit int, f *Filter) ([]Event, uint64) {
+	// Only the events to look at are taken under the lock, which new requests
+	// wait on. They are matched after it is given back: with a filter that
+	// fits few of them, that is a search through the whole ring.
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	k, last := s.n, s.seq
+	if seq < last && last-seq < uint64(k) {
+		k = int(last - seq) // the others are what the caller has
+	}
+	if f.Empty() && limit < k {
+		k = limit
+	}
+	if seq >= last || limit < 1 {
+		k = 0
+	}
+	newest := make([]*Event, k) // newest first
+	for i := range newest {
+		newest[i] = s.ring[(s.head-1-i+ringSize)%ringSize]
+	}
+	s.mu.Unlock()
 	var out []Event
-	for i := 1; i <= s.n && len(out) < limit; i++ { // newest first, stop at what the caller has
-		e := s.ring[(s.head-i+ringSize)%ringSize]
-		if e.Seq <= seq {
+	for _, e := range newest {
+		if e.Seq <= seq || len(out) >= limit {
 			break
 		}
 		if f.Match(e) {
@@ -984,7 +1021,7 @@ func (s *Store) Since(seq uint64, limit int, f *Filter) ([]Event, uint64) {
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out, s.seq
+	return out, last
 }
 
 // Scan calls fn for every stored event in [from, to) that matches, oldest day
@@ -1017,15 +1054,15 @@ func (s *Store) Recent(ctx context.Context, from, to int64, limit int, f *Filter
 	var out []Event
 	s.mu.Lock()
 	if s.ringCovers(from) {
-		// Newest first, stopping at the limit: this runs under the lock that
-		// new events wait on, so it must not copy the whole ring.
-		for i := 1; i <= s.n && len(out) < limit; i++ {
-			e := s.ring[(s.head-i+ringSize)%ringSize]
-			if e.T >= from && e.T < to && f.Match(e) {
+		// Searched after the lock is given back, as in Query: new requests wait
+		// on it, and a filter that fits few events is tried on all of them.
+		ring := s.ringCopy()
+		s.mu.Unlock()
+		for i := len(ring) - 1; i >= 0 && len(out) < limit; i-- { // newest first
+			if e := ring[i]; e.T >= from && e.T < to && f.Match(e) {
 				out = append(out, *e)
 			}
 		}
-		s.mu.Unlock()
 	} else {
 		s.mu.Unlock()
 		out = s.recentFromFiles(ctx, from, to, limit, f)

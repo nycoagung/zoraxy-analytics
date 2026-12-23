@@ -1,7 +1,7 @@
 package main
 
 // City lookup from a city-level IP database in MaxMind DB format, kept in
-// ./geo/ beside the binary. Such a database is far too large to embed (about
+// ./geo/ in the plugin folder. Such a database is far too large to embed (about
 // 130 MB on disk), so the plugin fetches it itself: the DB-IP "IP to City Lite" data
 // (CC BY 4.0, https://db-ip.com) as republished by the ip-location-db project
 // on the npm registry. It checks for a newer copy once a week. Only the
@@ -439,6 +439,9 @@ func (c *CityDB) fetch(ctx context.Context, url, wantSum string) (err error) {
 		final, want := cityFiles[path.Base(hd.Name)]
 		if !want || hd.Typeflag != tar.TypeReg || hd.Size > cityMaxFile {
 			continue
+		}
+		if _, twice := got[final]; twice { // or a package could go on for ever under one name
+			return errors.New("package: a database file is in it twice")
 		}
 		tmp := filepath.Join(c.dir, final+".tmp")
 		tmps = append(tmps, tmp)

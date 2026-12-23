@@ -9,7 +9,8 @@ import (
 	"strings"
 )
 
-// Config is read from config.json beside the binary. Every field is optional.
+// Config is read from config.json in the plugin folder, which is where Zoraxy
+// starts the plugin. Every field is optional.
 type Config struct {
 	LogDir            string   `json:"log_dir"`            // Zoraxy log folder; default ../../log
 	LogPrefix         string   `json:"log_prefix"`         // default "zr"
@@ -48,6 +49,9 @@ func loadConfig(dir string) Config {
 			if c.Err == "" {
 				c.Err = badAddress("trusted_proxies", c.TrustedProxies)
 			}
+			if c.Err == "" {
+				c.Err = badHost("ignore_hosts", c.IgnoreHosts)
+			}
 			strict := json.NewDecoder(bytes.NewReader(b))
 			strict.DisallowUnknownFields()
 			if err := strict.Decode(&Config{}); err != nil {
@@ -75,6 +79,23 @@ func loadConfig(dir string) Config {
 		c.DataDir = filepath.Join(dir, c.DataDir)
 	}
 	return c
+}
+
+// badHost names the first entry of a host list that can never be a request's
+// host, or returns "". A host is compared as it is recorded: the name alone,
+// without scheme, port or path, and no "*" stands for other names. An entry
+// written otherwise would be left out of nothing, and say so nowhere.
+func badHost(setting string, list []string) string {
+	for _, s := range list {
+		h := strings.TrimSpace(s)
+		if _, isIP := parsePrefix(strings.Trim(h, "[]")); isIP && !strings.Contains(h, "/") {
+			continue
+		}
+		if strings.ContainsAny(h, "/:* \t") {
+			return fmt.Sprintf("%s: %q is not a host name (write the name alone: no scheme, port, path or *)", setting, s)
+		}
+	}
+	return ""
 }
 
 // badAddress names the first entry of an address list that is neither an

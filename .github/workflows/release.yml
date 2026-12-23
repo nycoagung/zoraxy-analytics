@@ -41,6 +41,14 @@ jobs:
         run: |
           awk -v v="## ${TAG#v}" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # A release keeps the files it has. A tag pushed again from another
+            # commit must not change what people downloaded and checked; the
+            # same build run again (after an upload that failed) may finish.
+            if gh release download "$TAG" --pattern SHA256SUMS --output published.sums 2>/dev/null &&
+               ! cmp -s published.sums dist/SHA256SUMS; then
+              echo "release $TAG already has other files than this build made: they are not replaced"
+              exit 1
+            fi
             gh release upload "$TAG" dist/trafficanalytics_* dist/SHA256SUMS --clobber
           else
             gh release create "$TAG" dist/trafficanalytics_* dist/SHA256SUMS --verify-tag --title "$TAG" --notes-file notes.md

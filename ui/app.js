@@ -102,11 +102,16 @@ function init() {
   let timer = null;
   $('search').addEventListener('input', (ev) => {
     clearTimeout(timer);
-    timer = setTimeout(() => { state.q = ev.target.value.trim(); changed(); }, 350);
+    timer = setTimeout(() => {
+      const q = ev.target.value.trim();
+      if (q === state.q) return; // only a space more or less
+      state.q = q; changed();
+    }, 350);
   });
   $('pause').addEventListener('click', () => { setPaused(!state.paused); if (!state.paused) loadFeed(); });
   if (framed) {
     // Zoraxy shows plugins in a sandboxed frame that blocks downloads and new tabs.
+    $('dbip').replaceWith($('dbip').textContent); // a link that cannot open; its address is printed beside it
     $('export').addEventListener('click', (ev) => {
       ev.preventDefault();
       const n = $('frameNote');
@@ -115,21 +120,27 @@ function init() {
         el('code', { text: location.href }));
     });
   }
-  // back on the tab: show the present at once, not at the next tick
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+  // Nobody is looking: the tab is in the background, or Zoraxy shows another of its pages and keeps this
+  // frame loaded without a size. Nothing is asked for meanwhile.
+  const away = () => document.hidden || window.innerWidth === 0;
+  // back on the page: show the present at once, not at the next tick
+  const back = () => {
     loadStatus();
     if (!isOver()) { refresh(); loadFeed(); }
-  });
+  };
+  document.addEventListener('visibilitychange', () => { if (!away()) back(); });
   refresh(); loadFeed(); loadStatus(); loadWorld();
-  setInterval(() => { if (isLive() && !document.hidden) loadFeed(); }, FEED_EVERY);
-  let ticks = 0;
+  setInterval(() => { if (isLive() && !away()) loadFeed(); }, FEED_EVERY);
+  let ticks = 0, wasAway = false;
   setInterval(() => {
-    if (document.hidden || isOver()) return; // a past period does not change
+    if (away()) { wasAway = true; return; }
+    if (wasAway) { wasAway = false; back(); return; } // a frame gets no event when it is shown again
+    if (feedFailed) loadFeed(); // also for a past period, which is otherwise not asked about again
+    if (isOver()) return; // a past period does not change
     if (isLive()) refresh();
     else if (isCustom() && state.to - state.from <= 2 * HOUR_MS) { refresh(); loadFeed(); } // a short period still going on
     else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // Day, Week, Month: twice a minute
   }, SUMMARY_EVERY);
-  setInterval(() => { if (!document.hidden) loadStatus(); }, STATUS_EVERY);
+  setInterval(() => { if (!away()) loadStatus(); }, STATUS_EVERY);
 }
 init();

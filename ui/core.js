@@ -25,7 +25,9 @@ const SRC_TEXT = { log: 'Access log only', both: 'Access log + headers', sniff: 
 
 const MAP_CITIES = 200;    // city dots drawn; the server sends this many
 const OTHER = '(other)';   // the server's row for values past its limit
-const CARD_ROWS = 10;      // rows in a card; an expanded card shows up to 200 (set by the server)
+const CARD_ROWS = 10;      // rows in a card
+const EXPAND_ROWS = 200;   // rows of a card that was opened; the server sends this many
+const MAX_KEY = 160;       // bytes of a value the server counts and filters by; of a longer one, its start
 const FEED_ROWS = 400;     // rows kept in the live list
 const HISTORY_ROWS = 300;  // rows in the list of a Day, Week or Month
 const MAX_SHIFT = 400;     // periods the server lets one page back
@@ -112,10 +114,10 @@ function label(dim, k) {
       const i = k.lastIndexOf(', ');
       return i > 0 && /^[A-Z]{2}$/.test(k.slice(i + 2)) ? flag(k.slice(i + 2)) + k.slice(0, i) : k;
     }
-    case 'status': return STATUS_TEXT[k] ? k + ' ' + STATUS_TEXT[k] : k;
+    case 'status': return Object.hasOwn(STATUS_TEXT, k) ? k + ' ' + STATUS_TEXT[k] : k;
     case 'dev': case 'via': return k.charAt(0).toUpperCase() + k.slice(1);
     case 'outcome': return OUTCOMES[OUTCOME_KEYS.indexOf(k)] || k;
-    case 'src': return SRC_TEXT[k] || k;
+    case 'src': return Object.hasOwn(SRC_TEXT, k) ? SRC_TEXT[k] : k;
     default: return k;
   }
 }
@@ -128,7 +130,17 @@ function saveHash() {
   if (isCustom()) { p.set('from', state.from); p.set('to', state.to); }
   if (state.q) p.set('q', state.q);
   for (const [k, v] of Object.entries(state.filters)) p.set('f.' + k, v);
-  history.replaceState(null, '', '#' + p.toString());
+  // browsers refuse this when it is called very often (an arrow held down): the view must still change
+  try { history.replaceState(null, '', '#' + p.toString()); } catch (e) { /* the address keeps the earlier view */ }
+}
+// cutKey cuts a value the way the server does: to MAX_KEY bytes, never inside a character. A filter set from a
+// request's details (a long path) is then the row of the card that counts it, and is shown as that row.
+function cutKey(s) {
+  const b = new TextEncoder().encode(s);
+  if (b.length <= MAX_KEY) return s;
+  let n = MAX_KEY;
+  while (n > 0 && (b[n] & 0xc0) === 0x80) n--;
+  return new TextDecoder().decode(b.subarray(0, n));
 }
 function loadHash() {
   const p = new URLSearchParams(location.hash.slice(1));
@@ -139,7 +151,7 @@ function loadHash() {
     state.from = from; state.to = to;
   }
   state.q = p.get('q') || '';
-  for (const [k, v] of p) if (k.startsWith('f.') && Object.hasOwn(DIM_NAME, k.slice(2))) state.filters[k.slice(2)] = v;
+  for (const [k, v] of p) if (k.startsWith('f.') && Object.hasOwn(DIM_NAME, k.slice(2))) state.filters[k.slice(2)] = cutKey(v);
 }
 function query(extra) {
   const tz = -new Date().getTimezoneOffset(); // minutes east of UTC, as of now
@@ -172,20 +184,23 @@ function renderControls() {
   chips.replaceChildren();
   if (isCustom()) {
     const back = RANGE_LABEL[state.range] + (state.shift ? ', ' + state.shift + (state.shift === 1 ? ' period' : ' periods') + ' back' : '');
-    chips.append(el('button', { class: 'chip', title: 'Remove the time filter and go back to the view you came from (' + back + ')', onclick: clearCustom },
+    chips.append(el('button', { class: 'chip', title: 'Remove the time filter and go back to the view you came from (' + back + ')', onclick: () => { clearCustom(); focusChips(); } },
       el('b', { text: 'Time: ' }), spanText(state.from, state.to)));
   }
   for (const [k, v] of Object.entries(state.filters)) {
-    chips.append(el('button', { class: 'chip', title: 'Remove this filter', onclick: () => { delete state.filters[k]; changed(); } },
+    chips.append(el('button', { class: 'chip', title: 'Remove this filter', onclick: () => { delete state.filters[k]; changed(); focusChips(); } },
       el('b', { text: DIM_NAME[k] + ': ' }), label(k, v)));
   }
   if (state.q) {
-    chips.append(el('button', { class: 'chip', title: 'Remove the search', onclick: () => { state.q = ''; changed(); } },
+    chips.append(el('button', { class: 'chip', title: 'Remove the search', onclick: () => { state.q = ''; changed(); focusChips(); } },
       el('b', { text: 'Search: ' }), state.q));
   }
   $('pause').hidden = !isLive();
   $('feedTitle').textContent = isLive() ? 'Live requests' : 'Latest requests in this period';
 }
+// focusChips: the chips are built anew at every change, so the one that was clicked is gone and the keyboard
+// would start again at the top of the page; it goes on at the first chip left, else at the search box.
+function focusChips() { ($('chips').querySelector('button') || $('search')).focus(); }
 // Earlier and Later: a range pages by whole periods, a chosen period by its own length.
 function renderPaging() {
   const now = serverNow();

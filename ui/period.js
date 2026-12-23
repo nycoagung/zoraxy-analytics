@@ -1,5 +1,6 @@
 'use strict';
-// A period chosen by its start and end: a bar of the chart, a date range. Part of the dashboard: the files are loaded in the order
+// A period chosen by its start and end (a bar of the chart, a date range), and what every change of the view
+// goes through: filters, pause, changed(). Part of the dashboard: the files are loaded in the order
 // core.js, period.js, chart.js, map.js, lists.js, app.js (see index.html) and share their top-level names.
 // ---------- a period chosen by its start and end ----------
 const isCustom = () => state.from > 0;
@@ -7,9 +8,10 @@ const isCustom = () => state.from > 0;
 // plugin says so a few minutes after the period ends, once requests that are
 // recorded late have come in.
 const isOver = () => shownGen === state.gen && !!lastSummary.final;
-const isMidnight = (ms) => { const d = new Date(ms); return !d.getHours() && !d.getMinutes() && !d.getSeconds() && !d.getMilliseconds(); };
 // addDays moves by calendar days, so a day of 23 or 25 hours stays a whole day.
 const addDays = (ms, n) => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n).getTime(); };
+// isMidnight: the start of a day. Where the clocks change at midnight that is 01:00 once a year, not 00:00.
+const isMidnight = (ms) => ms === addDays(ms, 0);
 function ymd(ms) { // the value of a date input
   const d = new Date(ms);
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
@@ -66,7 +68,10 @@ function fillDates(force) {
   }
   let from = now, to = now + 1;
   if (isCustom()) ({ from, to } = state);
-  else if (lastSummary && (force || shownGen === state.gen)) { from = lastSummary.from; to = Math.min(lastSummary.to, now + 1); }
+  else if (lastSummary && (force || shownGen === state.gen)) {
+    from = lastSummary.from; to = Math.min(lastSummary.to, now + 1);
+    if (lastSummary.bucket >= DAY_MS) { const [a, b] = daysOf(lastSummary); from = a; to = Math.min(b, now) + 1; } // the days the header names
+  }
   else if (!force) return;
   const a = ymd(from), b = ymd(Math.max(from, to - 1));
   if (!force && (datesEdited || a + ' ' + b === datesFilled)) return;
@@ -109,6 +114,7 @@ function initDates() {
 }
 
 function setFilter(dim, value) {
+  value = cutKey(value);
   if (state.filters[dim] === value) delete state.filters[dim]; else state.filters[dim] = value;
   changed();
 }
@@ -126,6 +132,7 @@ function changed() {
   viewCtl = new AbortController();
   state.seq = 0;
   if (mapHover.key) { stopMapLoad(); mapHover.events = null; } // the open popup's list is for the old view
+  hideChartTip(); // and the chart's popup is for a bar of the old view
   $('feed').tBodies[0].replaceChildren();
   refresh();
   loadFeed();

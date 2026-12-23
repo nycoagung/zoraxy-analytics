@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,14 +107,53 @@ func hdr(h map[string][]string, name string, n int) string {
 	return ""
 }
 
+// maxHops is how much of the end of an X-Forwarded-For list is kept.
+const maxHops = 256
+
 // lastHops returns the end of an X-Forwarded-For list. Proxies append, so
-// the entries that can be believed are the last ones.
+// the entries that can be believed are the last ones. Of a longer list the
+// entry that was cut goes too and an empty one stands in its place: what is
+// left of an address can read as another address.
 func lastHops(xff string) string {
-	const keep = 256
-	if len(xff) > keep {
-		xff = xff[len(xff)-keep:]
+	if len(xff) > maxHops {
+		xff = xff[len(xff)-maxHops:]
+		i := strings.IndexByte(xff, ',')
+		if i < 0 {
+			return ""
+		}
+		xff = xff[i:]
 	}
-	return clip(xff, keep)
+	return clip(xff, maxHops)
+}
+
+// forwardedFor returns the end of the X-Forwarded-For list of a request: all
+// its header lines in order, since some proxies add theirs as a line of its
+// own, and of the whole the end. The start is the visitor's to write, as long
+// as they like, so nothing may be cut there before the end is taken.
+func forwardedFor(h map[string][]string) string {
+	const name = "X-Forwarded-For"
+	v := h[name]
+	if len(v) == 0 {
+		for k, w := range h {
+			if strings.EqualFold(k, name) {
+				v = w
+				break
+			}
+		}
+	}
+	out := ""
+	for i := len(v) - 1; i >= 0 && len(out) <= maxHops; i-- {
+		line := v[i]
+		if len(line) > maxHops+1 {
+			line = line[len(line)-maxHops-1:]
+		}
+		if i == len(v)-1 {
+			out = line
+		} else {
+			out = line + "," + out
+		}
+	}
+	return lastHops(out)
 }
 
 func decodeSniff(body []byte) (*sniffed, error) {
@@ -140,7 +180,7 @@ func decodeSniff(body []byte) (*sniffed, error) {
 	s.cfIP = hdr(p.Header, "Cf-Connecting-Ip", 64)
 	s.cfCC = hdr(p.Header, "Cf-Ipcountry", 8)
 	s.cfRay = hdr(p.Header, "Cf-Ray", 64)
-	s.xff = lastHops(hdr(p.Header, "X-Forwarded-For", 8<<10))
+	s.xff = forwardedFor(p.Header)
 	s.xfProto = hdr(p.Header, "X-Forwarded-Proto", 16)
 	s.cfVisitor = hdr(p.Header, "Cf-Visitor", 64)
 	return s, nil
@@ -213,7 +253,8 @@ func NewPipeline(cfg Config, geo *GeoDB, city *CityDB, st *Store) *Pipeline {
 		ignIP: parsePrefixes(cfg.IgnoreIPs), ignHost: map[string]bool{}, pending: map[string][]*sniffed{},
 		hostLogAt: map[string]int64{}, halves: map[string][]half{}}
 	for _, h := range cfg.IgnoreHosts {
-		p.ignHost[strings.ToLower(strings.TrimSpace(h))] = true
+		// as splitHostPort writes a request's host: lower case, an address without its brackets
+		p.ignHost[strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")] = true
 	}
 	return p
 }
@@ -241,7 +282,7 @@ func (p *Pipeline) OnSniff(s *sniffed) {
 		if !old.done {
 			p.unpend(old)
 			p.Evicted++
-			if p.hostLogAt[old.host] == 0 {
+			if !p.logs(old.host) {
 				unlogged = append(unlogged, old)
 			}
 		}
@@ -272,6 +313,35 @@ func (p *Pipeline) finishUnlogged(s *sniffed) {
 		UA: s.ua, Class: "unlogged"}
 	e.Path, e.Query = s.path, s.query
 	p.finish(e, s)
+}
+
+// logs reports whether host is known to write access log lines. The caller
+// holds p.mu.
+func (p *Pipeline) logs(host string) bool {
+	_, ok := p.hostLogAt[host]
+	return ok
+}
+
+// noteLog remembers that host wrote a log line at at. When the table is full,
+// the tenth of it that logged longest ago gives way. Refusing the new host
+// instead would let a visitor fill the table with made-up host names, and the
+// requests of every real host not yet in it would then be given up after
+// pendingWait and recorded twice. The caller holds p.mu.
+func (p *Pipeline) noteLog(host string, at int64) {
+	if !p.logs(host) && len(p.hostLogAt) >= maxLogHosts {
+		times := make([]int64, 0, len(p.hostLogAt))
+		for _, t := range p.hostLogAt {
+			times = append(times, t)
+		}
+		slices.Sort(times)
+		limit := times[len(times)/10]
+		for h, t := range p.hostLogAt {
+			if t <= limit {
+				delete(p.hostLogAt, h)
+			}
+		}
+	}
+	p.hostLogAt[host] = at
 }
 
 // unpend takes s out of the pending table. The caller holds p.mu.
@@ -305,9 +375,11 @@ func (p *Pipeline) OnLogLine(e *Event, rawURI string) {
 		}
 		return
 	}
-	if len(p.hostLogAt) < maxLogHosts || p.hostLogAt[e.Host] != 0 {
-		p.hostLogAt[e.Host] = e.T
-	}
+	p.noteLog(e.Host, e.T)
+	// The log has no request number, so the line takes the oldest waiting
+	// request that fits it. Where everybody arrives through one proxy address,
+	// equal requests of different visitors fit equally, and they do not always
+	// end in the order they began: one with the line's user agent goes first.
 	var s *sniffed
 	path, query := splitURI(rawURI)
 	lt := time.UnixMilli(e.T)
@@ -318,8 +390,13 @@ func (p *Pipeline) OnLogLine(e *Event, rawURI string) {
 		if e.IP != "" && c.zip != "" && e.IP != c.zip {
 			continue
 		}
-		s = c
-		break
+		if s == nil {
+			s = c
+		}
+		if c.ua == e.UA {
+			s = c
+			break
+		}
 	}
 	if s != nil {
 		p.unpend(s)
@@ -387,7 +464,15 @@ func (p *Pipeline) SweepHalves(now time.Time, all bool) {
 
 // Sweep emits sniffed requests that never got an access log line (logging
 // switched off for that host, or a connection that is still open).
-func (p *Pipeline) Sweep(now time.Time) {
+func (p *Pipeline) Sweep(now time.Time) { p.sweep(now, false) }
+
+// SweepUnlogged is the sweep at shutdown. The requests still waiting on a
+// host that writes no log lines are recorded now, since nothing else ever
+// would: a restart would lose the last pendingWait of them. Those of a host
+// that does log are left to their line, which is read after the restart.
+func (p *Pipeline) SweepUnlogged() { p.sweep(time.Now(), true) }
+
+func (p *Pipeline) sweep(now time.Time, last bool) {
 	var old []*sniffed
 	p.mu.Lock()
 	nowMs := now.UnixMilli()
@@ -400,8 +485,10 @@ func (p *Pipeline) Sweep(now time.Time) {
 		keep := list[:0]
 		for _, s := range list {
 			wait := pendingWait
-			if p.hostLogAt[s.host] != 0 {
+			if p.logs(s.host) {
 				wait = pendingWaitLogged
+			} else if last {
+				wait = -1
 			}
 			if now.Sub(s.at) > wait {
 				s.done = true
@@ -514,8 +601,12 @@ func (p *Pipeline) applySniff(e *Event, s *sniffed) {
 	if peerTrusted {
 		if a, err := netip.ParseAddr(strings.TrimSpace(s.cfIP)); err == nil && peerCF {
 			ip = a.Unmap().String()
-		} else if x := p.rightmostUntrusted(s.xff); x != "" {
+		} else if x := p.forwardedClient(s.xff); x != "" {
 			ip = x
+		} else {
+			// The proxy did not say who the visitor is, or not readably. Its
+			// own address is all there is, as for a line seen only in the log.
+			e.Via = viaHidden
 		}
 	}
 	if ip != s.peer {
@@ -534,10 +625,14 @@ func (p *Pipeline) applySniff(e *Event, s *sniffed) {
 		}
 	}
 	if peerTrusted {
+		cfVisitor := ""
+		if peerCF { // a CF-* header is Cloudflare's to set, like the others above
+			cfVisitor = s.cfVisitor
+		}
 		switch {
-		case strings.Contains(s.cfVisitor, `"scheme":"https"`), strings.EqualFold(s.xfProto, "https"):
+		case strings.Contains(cfVisitor, `"scheme":"https"`), strings.EqualFold(s.xfProto, "https"):
 			e.Sch = "https"
-		case strings.Contains(s.cfVisitor, `"scheme":"http"`), strings.EqualFold(s.xfProto, "http"):
+		case strings.Contains(cfVisitor, `"scheme":"http"`), strings.EqualFold(s.xfProto, "http"):
 			e.Sch = "http"
 		}
 	}
@@ -577,18 +672,42 @@ const (
 	viaUntrusted = "proxy (not in trusted_proxies)"
 )
 
-func (p *Pipeline) rightmostUntrusted(xff string) string {
+// hopAddr reads one entry of X-Forwarded-For: an address, which some proxies
+// write with the port (192.0.2.1:4711, [2001:db8::1]:4711).
+func hopAddr(s string) (netip.Addr, bool) {
+	s = strings.TrimSpace(s)
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap(), true
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+// forwardedClient names the visitor from the end of an X-Forwarded-For list,
+// or returns "" when the list does not say. Each entry was added by the hop
+// to its right, so from the right every entry is true for as long as the one
+// before it was a trusted proxy: the visitor is the first that is not one. A
+// list of trusted addresses only (a visitor inside a trusted range) names its
+// first; an entry that cannot be read ends the search.
+func (p *Pipeline) forwardedClient(xff string) string {
+	if xff == "" {
+		return ""
+	}
 	parts := strings.Split(xff, ",")
+	first := ""
 	for i := len(parts) - 1; i >= 0; i-- {
-		a, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
-		if err != nil {
+		a, ok := hopAddr(parts[i])
+		if !ok {
 			return ""
 		}
-		if s := a.Unmap().String(); !inPrefixes(p.trusted, s) {
-			return s
+		first = a.String()
+		if !inPrefixes(p.trusted, first) {
+			return first
 		}
 	}
-	return ""
+	return first
 }
 
 func isAlpha(s string) bool {

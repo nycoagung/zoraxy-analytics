@@ -1,5 +1,88 @@
 # Changelog
 
+## Unreleased
+
+A review of the whole project: what it found, fixed.
+
+- **Check `ignore_hosts` before you update.** An entry there that can never
+  be a request's host (with a scheme, a port, a path, a `*` or a space) now
+  makes `config.json` unusable, like a bad address in `ignore_ips`: nothing
+  is recorded and the page names the entry. Before, the entry matched
+  nothing and its host went on being recorded without a word.
+- Client address behind your own proxy (`trusted_proxies`):
+  - `X-Forwarded-For` is read from its end, over all its lines. Before, only
+    the first line and its first 8 KB were looked at, so a visitor who sent a
+    long header of their own, or a header line of their own in front of a
+    proxy that adds a second one, chose the address they were recorded
+    under, or one in `ignore_ips` to not be recorded at all. Requests
+    through Cloudflare were not affected.
+  - An entry with a port (`192.0.2.1:4711`) is read.
+  - When the proxy does not name the visitor, the request is marked "proxy
+    (client hidden)" and gets no country, instead of counting the proxy as a
+    visitor.
+  - A visitor inside a trusted range is shown by their own address, not the
+    proxy's.
+  - `CF-Visitor` is believed only from Cloudflare, as the README says.
+- When the clocks go back, the hour that comes twice is read right. The
+  access log does not say which of the two a line is from, and one of them
+  was taken an hour off: its requests stood in the wrong hour, and in time
+  zones behind UTC those of tagged hosts were recorded twice, once without
+  their headers.
+- A stop of the plugin (an update, a restart of Zoraxy) no longer loses the
+  last five minutes of requests on hosts that write no log lines.
+- Windows clients that do not name Windows (a mapped WebDAV share,
+  `Microsoft-CryptoAPI`, BITS) were shown as ChromeOS; televisions with
+  Android as tablets.
+- A request with very long headers is still read with them: the hook's limit
+  is 8 MB instead of 1 MB, which a visitor could pass on purpose to be
+  recorded without headers. A call that cannot be read is counted
+  (`bad_sniffs` on the status).
+- Equal requests of several visitors behind one address are joined with the
+  right headers more often: the log line takes the waiting request with its
+  user agent.
+- Made-up host names can no longer fill the table of hosts known to write log
+  lines and so have long requests of real hosts recorded twice.
+- A call for data that a browser marks as made by another site's page is
+  refused, and an export whose reader stops reading is given up after two
+  minutes instead of holding the one export for ever.
+- Export CSV: a formula sign after a `;` inside a value gets a quote as well,
+  for spreadsheets that take `;` as the separator.
+- Month and Week views hold up new requests for less long (the totals are
+  added up a day at a time, about a fifth faster), and so do the request list
+  and a filtered Realtime view. A view over old days that another view took
+  out of memory counts them again instead of showing too little. Past its
+  limit, a long card keeps the same rows from one refresh to the next.
+- A saved file of this plugin that is damaged in two more ways (hourly totals
+  without hours, a log position with an impossible length) is passed over
+  instead of stopping the plugin; a log folder on a share that went away and
+  came back is read on where it was, not from the start of the month; a city
+  package cannot name the same file twice.
+- Page:
+  - The request list of Day, Week, Month and a chosen period is no longer
+    built anew at every refresh. That threw away a text selection, the
+    keyboard's place and a click that fell in that moment. It now stays
+    while the answer is the same, while text in it is selected and while the
+    keyboard is in it; when it cannot be loaded it says so and tries again.
+  - In a Month view across a clock change the date fields named a day too
+    early or too late.
+  - Earlier and Later held down no longer stop working in Safari.
+  - Hour and Realtime, paged back, no longer say "Last hour" and "Last 30
+    minutes".
+  - The chart's popup goes when the view changes, and is not read out again
+    by a screen reader at every mouse move; the chart is announced as
+    something the keyboard works; the "filter" buttons of a request's
+    details say what they filter by; after a chip is removed the keyboard
+    stays with the chips.
+  - A filter on a value longer than the server counts (a very long path) is
+    shown as the row it is.
+  - In time zones where the clocks change at midnight, the day marks on the
+    chart's axis were missing on that day.
+  - Inside Zoraxy the "IP Geolocation by DB-IP" link, which cannot open
+    there, is plain text; while Zoraxy shows another of its pages the
+    dashboard asks for nothing.
+- Release: a tag pushed again from another commit cannot replace the files
+  of a release that has them.
+
 ## 1.7.0
 
 - **Check `ignore_ips` and `trusted_proxies` before you update.** An entry

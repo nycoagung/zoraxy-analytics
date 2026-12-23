@@ -25,13 +25,17 @@ const fmtTime = (ms, withDate) => (withDate ? FMT.hmDate : FMT.hm).format(ms);
 // Daily bars are cut at today's UTC offset. Across a clock change a bar then
 // starts at 23:00 or 01:00, so a day is named by the middle of its bar.
 const dayOf = (bucketStart) => bucketStart + DAY_MS / 2;
+// daysOf: the first and the last day that a summary with daily bars covers, each as a time within that day.
+const daysOf = (d) => [dayOf(d.from), state.shift ? d.to - DAY_MS / 2 : d.to - 1];
+const PAGED_LABEL = { '30m': '30 minutes', '1h': 'Hour' }; // paged back, they are no longer the last ones
 function renderPeriod(d) {
   if (d.range === 'custom') { setText($('period'), ''); return; } // the Time chip names it
   const daily = d.bucket >= DAY_MS;
+  const days = daysOf(d);
   const txt = daily
-    ? FMT.day.format(dayOf(d.from)) + ' to ' + FMT.dayYear.format(state.shift ? d.to - DAY_MS / 2 : d.to - 1)
+    ? FMT.day.format(days[0]) + ' to ' + FMT.dayYear.format(days[1])
     : fmtTime(d.from, true) + ' to ' + fmtTime(d.to, true);
-  setText($('period'), RANGE_LABEL[d.range] + ': ' + txt);
+  setText($('period'), ((state.shift && PAGED_LABEL[d.range]) || RANGE_LABEL[d.range]) + ': ' + txt);
 }
 
 // ---------- chart: stacked bars by outcome ----------
@@ -47,7 +51,7 @@ function bucketLabel(d, t) {
 const byDays = (d) => d.range === '7d' || (d.range === 'custom' && d.bucket === HOUR_MS && d.series.length > 48);
 function axisLabel(d, t) {
   if (d.bucket >= DAY_MS) return FMT.day.format(dayOf(t));
-  if (d.range === '7d' || (d.range === 'custom' && d.bucket === HOUR_MS && new Date(t).getHours() === 0)) return FMT.weekday.format(t);
+  if (d.range === '7d' || (d.range === 'custom' && d.bucket === HOUR_MS && isMidnight(t))) return FMT.weekday.format(t);
   if (d.bucket < 60000) return FMT.hms.format(t);
   return fmtTime(t);
 }
@@ -101,7 +105,7 @@ function renderChart(d) {
       y -= h;
       c.append(svg('rect', { class: 'c' + k, x, y: y + (h > 3 ? 1 : 0), width: bw, height: Math.max(1, h - (h > 3 ? 1 : 0)), rx: bw > 6 ? 2 : 0 }));
     }
-    const labelled = byDays(d) ? new Date(r[0]).getHours() === 0 : i % every === 0;
+    const labelled = byDays(d) ? isMidnight(r[0]) : i % every === 0;
     if (labelled) {
       const tx = svg('text', { x: L + i * step + step / 2, y: H - 6, 'text-anchor': 'middle' });
       tx.textContent = axisLabel(d, r[0]);
@@ -236,19 +240,26 @@ function placeTip(tip, box, cx, cy) {
   tip.style.left = Math.max(0, x) + 'px';
   tip.style.top = Math.max(0, y) + 'px';
 }
+let tipSays = ''; // what the popup says now
 function showTip(ev, d, r) {
   const tip = $('tip');
-  const rows = [el('div', { class: 't', text: bucketLabel(d, r[0]) })];
-  for (let k = 0; k < 4; k++) {
-    rows.push(el('div', { class: 'r' }, el('span', null, el('i', { class: 'c' + k }), OUTCOMES[k]), el('span', { text: nf.format(r[k + 1]) })));
+  const unit = bucketName(d);
+  const how = !canZoom(d) ? '' : ({ touch: 'Tap again to show ', key: 'Press Enter to show ' }[pointer] || 'Click to show ') +
+    (/^\d/.test(unit) ? 'these ' : 'this ') + unit;
+  const title = bucketLabel(d, r[0]);
+  // Written only when it says something new: every mouse move and every refresh comes here, and a popup
+  // written again is read out again by a screen reader.
+  const says = [title, r[1], r[2], r[3], r[4], how].join('\n');
+  if (says !== tipSays) {
+    tipSays = says;
+    const rows = [el('div', { class: 't', text: title })];
+    for (let k = 0; k < 4; k++) {
+      rows.push(el('div', { class: 'r' }, el('span', null, el('i', { class: 'c' + k }), OUTCOMES[k]), el('span', { text: nf.format(r[k + 1]) })));
+    }
+    rows.push(el('div', { class: 'r' }, el('span', { text: 'Total' }), el('span', { text: nf.format(r[1] + r[2] + r[3] + r[4]) })));
+    if (how) rows.push(el('div', { class: 'm', text: how }));
+    tip.replaceChildren(...rows);
   }
-  rows.push(el('div', { class: 'r' }, el('span', { text: 'Total' }), el('span', { text: nf.format(r[1] + r[2] + r[3] + r[4]) })));
-  if (canZoom(d)) {
-    const unit = bucketName(d);
-    const how = { touch: 'Tap again to show ', key: 'Press Enter to show ' }[pointer] || 'Click to show ';
-    rows.push(el('div', { class: 'm', text: how + (/^\d/.test(unit) ? 'these ' : 'this ') + unit }));
-  }
-  tip.replaceChildren(...rows);
   tip.hidden = false;
   placeTip(tip, $('chart').getBoundingClientRect(), ev.clientX, ev.clientY);
 }

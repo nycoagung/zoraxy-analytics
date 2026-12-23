@@ -69,6 +69,14 @@ func TestParseUA(t *testing.T) {
 		{"curl/8.7.1", "bot", "Unknown", "curl"},
 		{"", "bot", "Unknown", "(no user agent)"},
 		{"WeirdClient/1.0", "unknown", "Unknown", "WeirdClient"},
+		// "Microsoft" holds the letters of "CrOS"
+		{"Microsoft-WebDAV-MiniRedir/10.0.19045", "unknown", "Windows", "Microsoft-WebDAV-MiniRedir"},
+		{"Microsoft Office Excel 2014", "unknown", "Unknown", "Microsoft"},
+		{"Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "desktop", "ChromeOS", "Chrome"},
+		// a television with Android is not a tablet
+		{"Mozilla/5.0 (Linux; Android 9; BRAVIA 4K GB ATV3 Build/PTT1.190515.001.S104) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/88.0 Safari/537.36", "tv", "Android", "Chrome"},
+		{"Mozilla/5.0 (Linux; Android 7.1.2; AFTMM Build/NS6265; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/70.0.3538.110 Mobile Safari/537.36", "tv", "Android", "Chrome"},
+		{"Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36", "tablet", "Android", "Chrome"},
 	}
 	for _, c := range cases {
 		u := parseUA(c.ua)
