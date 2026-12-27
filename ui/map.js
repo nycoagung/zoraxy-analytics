@@ -1,6 +1,6 @@
 'use strict';
 // The world map. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 // ---------- world map: shading by country, a dot per city, a ring for each new request ----------
 let world = null;
 // Country codes are used as keys, so these maps have no prototype: a code such
@@ -34,7 +34,7 @@ async function loadWorld() {
     $('mapPanel').hidden = true; // the Countries card still has the numbers
     return;
   }
-  if (lastSummary) renderMap(lastSummary);
+  if (state.view === 'traffic' && lastSummary) renderMap(lastSummary);
 }
 let mapCounts = Object.create(null);
 let mapTotal = 0;
@@ -112,7 +112,7 @@ function applyView(zoomChanged) {
   if (!zoomChanged) return;
   const r = (COUNTRY_DOT / markScale()).toFixed(2);
   for (const cc of Object.keys(mapEls)) if (mapEls[cc].tagName === 'circle') mapEls[cc].setAttribute('r', r);
-  if (lastSummary) draw('city dots', renderCities, lastSummary);
+  if (state.view === 'traffic' && lastSummary) draw('city dots', renderCities, lastSummary);
 }
 // Zooms by factor, keeping the map point under the client position (cx, cy)
 // where it is; without a position, the middle of the view.

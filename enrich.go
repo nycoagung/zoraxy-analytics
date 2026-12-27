@@ -202,6 +202,7 @@ type Pipeline struct {
 	trusted []netip.Prefix
 	cf      []netip.Prefix // Cloudflare's own ranges: only these may set CF-* headers
 	ignIP   []netip.Prefix
+	ownIP   []netip.Prefix
 	ignHost map[string]bool
 
 	mu        sync.Mutex
@@ -267,7 +268,7 @@ func NewPipeline(cfg Config, geo *GeoDB, city *CityDB, st *Store) *Pipeline {
 		tp = cloudflareRanges
 	}
 	p := &Pipeline{cfg: cfg, geo: geo, city: city, store: st, trusted: parsePrefixes(tp), cf: parsePrefixes(cloudflareRanges),
-		ignIP: parsePrefixes(cfg.IgnoreIPs), ignHost: map[string]bool{}, pending: map[string][]*sniffed{},
+		ignIP: parsePrefixes(cfg.IgnoreIPs), ownIP: parsePrefixes(cfg.OwnIPs), ignHost: map[string]bool{}, pending: map[string][]*sniffed{},
 		hostLogAt: map[string]int64{}, halves: map[string][]half{}}
 	for _, h := range cfg.IgnoreHosts {
 		// as splitHostPort writes a request's host: lower case, an address without its brackets
@@ -617,12 +618,22 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 	}
 	u := parseUA(e.UA)
 	e.Dev, e.OS, e.Br, e.Bot = u.Dev, u.OS, u.Br, u.Bot
+	query := e.Query
 	if p.cfg.StoreQuery {
-		e.Query = maskQuery(e.Query)
+		e.Query = maskQuery(query)
 	} else {
 		e.Query = ""
 	}
+	if e.Query != query { // the last moment to see what the whole of it says
+		before, _ := findProbe(e.Path, query, e.UA)
+		if after, _ := findProbe(e.Path, e.Query, e.UA); after != before {
+			if e.Probe = noProbe; before != nil {
+				e.Probe = before.id
+			}
+		}
+	}
 	if p.cfg.MaskIPs {
+		e.Own = len(p.ownIP) > 0 && inPrefixes(p.ownIP, e.IP)
 		e.IP = maskIP(e.IP)
 		e.Peer = maskIP(e.Peer)
 		e.SPort = 0 // with the time, a source port can single out one device behind the prefix

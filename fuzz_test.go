@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
 	"net/netip"
 	"strings"
 	"testing"
@@ -8,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-// Fuzz targets for the three readers of outside input. Each states what must
+// Fuzz targets for the readers of outside input. Each states what must
 // hold for any input at all. `go test` runs them on the seeds below;
 // `./build.sh fuzz` lets the fuzzer look for more.
 
@@ -162,5 +165,76 @@ func FuzzMaskQuery(f *testing.F) {
 		if again := maskQuery(out); again != out {
 			t.Fatalf("masking twice differs: %q, then %q", out, again)
 		}
+	})
+}
+
+// Whatever a visitor asks for, the reader of probes ends, gives the same
+// answer again, and names a pattern that is in the list.
+func FuzzFindProbe(f *testing.F) {
+	for _, r := range probeRules {
+		for _, l := range r.like {
+			if ua, ok := strings.CutPrefix(l, "UA: "); ok {
+				f.Add("/", "", ua)
+				continue
+			}
+			p, q := splitURI(l)
+			f.Add(p, q, "")
+		}
+	}
+	f.Add("/%25252e%25%32%65/%c0%ae/\\..\\", "a=%00&b=%", "\xff")
+	f.Fuzz(func(t *testing.T, path, query, ua string) {
+		r, inPath := findProbe(path, query, ua)
+		if again, in := findProbe(path, query, ua); again != r || in != inPath {
+			t.Fatalf("%v, then %v", r, again)
+		}
+		if r != nil && probeByID[r.id] != r {
+			t.Fatalf("a pattern that is not in the list: %+v", r)
+		}
+		if r == nil && inPath {
+			t.Fatal("no probe, but in the path")
+		}
+		plain, _ := plainForm(path)
+		if len(plain) > len(path) {
+			t.Fatalf("%q grew to %q", path, plain)
+		}
+		d := newProbeDay(0)
+		for i := int64(1); i < 3; i++ {
+			d.add(&Event{T: i, Host: "a.example", IP: "203.0.113.5", Method: "GET", Path: path, Query: query, UA: ua, Status: 200, Src: "both"})
+		}
+		if (r != nil && r.when == always) != (d.probes == 2) && (r == nil || r.when == always) {
+			t.Fatalf("%v, but %d probes were kept", r, d.probes)
+		}
+	})
+}
+
+// A damaged summary is refused, and whatever is taken can be used.
+func FuzzSavedProbes(f *testing.F) {
+	d := newProbeDay(0)
+	for i := int64(1); i < 6; i++ {
+		d.add(&Event{T: i, Host: "a.example", IP: "203.0.113.5", Method: "GET", Path: []string{"/.env", "/"}[i%2], Status: 200})
+	}
+	sv := savedProbes{V: probesVersion, Rules: probeSum, Day: "20200101", Size: 5, IPs: d.ips, CCs: d.ccs, Hosts: d.hosts, Paths: d.paths, Own: d.own, Logs: d.logs}
+	for _, it := range d.items {
+		sv.Items = append(sv.Items, it.T, it.IP, it.Path, uint32(it.Host), uint32(it.Status), uint32(it.Rule), uint32(it.Flags))
+	}
+	good, _ := json.Marshal(sv)
+	f.Add(good)
+	f.Add([]byte(`{}`))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		var b bytes.Buffer
+		zw := gzip.NewWriter(&b)
+		zw.Write(body)
+		zw.Close()
+		sv, err := decodeProbes(&b, "20200101")
+		if err != nil {
+			return
+		}
+		d := sv.day(dayStart("20200101"))
+		v := newProbeView(probeQuery{from: d.start, to: d.start + dayMs, limit: 1, window: 1, ban: hourMs}, map[string]*hostAnswers{})
+		v.addDay(d.snapshot(), d.start)
+		if r := v.result(); r.Probes > len(sv.Items)/probeItemLen {
+			t.Fatalf("%d probes of %d entries", r.Probes, len(sv.Items)/probeItemLen)
+		}
+		d.add(&Event{T: d.start + 9, Host: "a.example", IP: "203.0.113.5", Method: "GET", Path: "/.env", Status: 404})
 	})
 }

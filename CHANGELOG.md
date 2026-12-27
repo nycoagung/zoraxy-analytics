@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.9.0
+
+- New view **Suspicious**, beside the title: who is probing your sites for
+  weaknesses, which probes got a success status, what a ban would have done,
+  and your own addresses apart from the rest. It uses the same periods,
+  filters and search as Traffic. It only watches: nothing is blocked, and the
+  hook is still answered with "skip". What it counts, and what it cannot know,
+  is in the README under "Suspicious visitors".
+- New setting `own_ips`: your own addresses, never counted as suspicious. An
+  entry that is not an address or a CIDR makes `config.json` unusable, as in
+  `ignore_ips`.
+- With `store_query` off or a value masked, the name of the pattern that the
+  whole query fitted is stored with the request (never the query itself).
+- New files `data/probes-YYYYMMDD.json.gz`, one per day, so that a month opens
+  quickly. They are made from the stored requests, also for days before this
+  version, and go with their day. Delete them if you go back to an older
+  version.
+
 ## 1.8.1
 
 - A host with two or more tags that all have this plugin was counted twice or

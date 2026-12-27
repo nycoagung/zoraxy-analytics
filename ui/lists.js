@@ -1,6 +1,6 @@
 'use strict';
 // The breakdown cards and the request list. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 // ---------- breakdown cards ----------
 // A card is built once and then updated in place, so a row or button keeps
 // keyboard focus and a click is never lost to a refresh.
@@ -149,7 +149,7 @@ function feedInUse(body) {
 async function loadFeed() {
   const body = $('feed').tBodies[0];
   const gen = state.gen;
-  if (feedBusy) return;
+  if (feedBusy || state.view !== 'traffic') return;
   feedBusy = true;
   try {
     if (isLive()) {

@@ -29,6 +29,10 @@ arrow keys and press Enter). **Dates** chooses a range of whole days, up to
 31. It stays open with the dates on show until you close it or pick Realtime,
 Hour, Day, Week or Month; the arrows then move by the same length.
 
+**Suspicious**, beside the title, shows who is looking for weaknesses in your
+sites and whether a probe got an answer; see
+[Suspicious visitors](#suspicious-visitors).
+
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
 rate limit, ...), user agent, device, OS, browser, bot or tool name. With the
@@ -115,8 +119,8 @@ Optional `config.json` in the plugin folder (see `config.example.json`); restart
 the plugin after changing it. If the file is there but cannot be read (a typing
 mistake in the JSON, a wrong kind of value), the plugin records nothing and the
 page says so: the file may hold privacy settings that the defaults would undo.
-The same goes for an entry of `ignore_ips` or `trusted_proxies` that is not an
-address or a CIDR. A setting it does not know is ignored, with a note on the
+The same goes for an entry of `ignore_ips`, `trusted_proxies` or `own_ips` that
+is not an address or a CIDR. A setting it does not know is ignored, with a note on the
 page.
 
 | Key | Default | Meaning |
@@ -130,8 +134,72 @@ page.
 | `backfill` | true | Read existing log files on first start |
 | `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them, so add Cloudflare's again if you still use it. The `CF-*` headers are believed only from Cloudflare's own ranges either way. See [Client address](#client-address) |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded. A host is written as its name alone: no scheme, port or path, and no `*` |
+| `own_ips` | empty | Your own addresses or CIDRs. The Suspicious view shows them apart and never counts them as suspicious. They are recorded like all others |
 | `cloudflare_country` | false | For requests that come through Cloudflare, take the country from Cloudflare's header instead of the built-in database. Either way the header is used when the database has no answer |
 | `city_update` | true | Download the city database and check weekly for a newer one |
+
+## Suspicious visitors
+
+The Suspicious view goes through the stored requests of the chosen period and
+filters, and shows:
+
+- **Probes that got an answer**, at the top: a request for something no site
+  should give away that got a success status (2xx), by site and path.
+- **Suspicious addresses**: country, first and last probe, number of probes,
+  sites tried and the kinds of probe (secret files, WordPress, code
+  injection, path tricks, control pages, scanner tools).
+- **What a ban would have done**: for example, 3 probes in 10 minutes = banned
+  for 24 hours. It counts the addresses banned, the probes stopped and the
+  ordinary requests lost, and names the addresses that would lose far more
+  than they sent probes, which are likely people.
+- **Your own addresses** (`own_ips`), counted nowhere else in this view. The
+  list as it is now is used for older days too.
+
+It only watches. Nothing is blocked, nothing is changed in Zoraxy, no request
+is made to your sites, and the hook is still answered with "skip".
+
+A probe is known by what it asks for, from a list of patterns that is part of
+the plugin and changes only with a new version. Errors alone never count,
+however many: programs that sync files or poll a home server cause thousands.
+A path is read up to three encodings deep (`%252e%252e%252f` is `../`), and a
+WordPress route in both of its forms (`/wp-json/...` and `?rest_route=/...`).
+Some requests are ordinary where the software is installed, such as
+`/wp-login.php`; they count only where the site answers "not found". What a
+user agent claims to be ("Googlebot") excuses nothing. Services that look at
+the whole internet, such as Censys and Shodan, are not counted: they ask for
+the front page.
+
+What it cannot know:
+
+- **Whether an answer was a leak.** Zoraxy's log has no response size. A page
+  that builds itself in the browser answers every address with 200, `/.env`
+  too. The plugin compares the answers of each site over the last week: a
+  site that says yes to probes for three or more unrelated programs, and more
+  often than it says "not found", is taken to send its normal page, and is
+  listed apart. That is likely, not certain, and a real file on such a site
+  would look the same. Open the path yourself to be sure.
+- Whether a probe in the query or the user agent did anything, or a call to
+  `/wp-json/batch/v1`, which answers 207 also on a patched site. These are
+  listed apart as well.
+- `/wp-json/batch/v1` and the list of WordPress users are also asked for by
+  WordPress's own pages. They count only when the referrer is known and is not
+  the site itself, so only on hosts with the tag. A forged referrer hides such
+  a call, and a browser that sends none can be counted.
+- With `store_query` off, a request is checked before its query is dropped,
+  and only the name of the pattern is stored. Of requests recorded before
+  1.9.0 only the path and the user agent can be checked.
+- With `mask_ips` on, a row, and a ban, stands for a whole /24 or /48. Your own
+  addresses are told apart when a request is recorded, so an address added to
+  `own_ips` later is not found in older days.
+- Several people can share one address. The ban preview cannot tell them
+  apart, and "ordinary requests" also holds the harmless part of a scan, so the
+  number lost is the highest it can be.
+
+The first look at a long period after an update reads each day once, about
+half a second for 200,000 requests; the plugin also does this by itself, one
+day a minute. With a filter or a search the requests are read from the files
+each time, so Realtime is then renewed twice a minute instead of every five
+seconds.
 
 ## Client address
 
@@ -199,7 +267,9 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 - Data files are created with owner-only permissions in `data/`: one
   `events-YYYYMMDD.jsonl` per day with every request, and beside it
   `hours-YYYYMMDD.json.gz` with that day's hourly totals (busiest addresses,
-  paths and so on). Both go when the day passes `retention_days`.
+  paths and so on) and `probes-YYYYMMDD.json.gz` with its probes and what
+  their addresses asked for in the 24 hours after. All go when the day passes
+  `retention_days`.
 - The local port has no login of its own. Another user or program on the
   Zoraxy host can read the dashboard's data through it, and can post made-up
   requests to the hook. Treat the host as trusted, as Zoraxy itself does for
@@ -244,6 +314,12 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   example 1,000 paths, 5,000 IPs), first come first kept; the rest are counted
   as "(other)". A result for a longer period holds up to eight times that.
   When the limit is reached, "Unique client IPs" shows a `+`.
+- The summaries for the Suspicious view (`data/probes-*.json.gz`) work the same
+  way. If you go back to 1.8.1 or older, delete them: those releases do not
+  remove them. A summary holds at most 50,000 probes of 10,000 addresses, 1,000
+  sites and 5,000 paths a day (twice as many sites and paths where they gave an
+  answer), and 50,000 ordinary requests, 10,000 of one address. A view follows
+  at most 50,000 addresses. Past a limit the figures it changes show a `+`.
 - A connection open for more than six hours (a long websocket) is counted
   twice: once when the wait for its log line ends, once when the line arrives.
 - Export CSV stops at 1,000,000 rows.

@@ -251,3 +251,96 @@ func BenchmarkMonthQuery(b *testing.B) {
 		query()
 	}
 }
+
+// probeEvent is request i of a site that is being probed: mostly ordinary
+// requests, some of them of the addresses that also send probes.
+func probeEvent(i int, t int64) *Event {
+	e := benchEvent(i, t)
+	switch paths := []string{"/.env", "/.git/config", "/wp-login.php", "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php"}; {
+	case i%30 == 0:
+		e.IP, e.Path, e.Status = fmt.Sprintf("198.51.100.%d", i/30%40), paths[i/30%len(paths)], 404
+	case i%5 == 0:
+		e.IP = fmt.Sprintf("198.51.100.%d", i/5%40)
+	case i%3 == 0:
+		e.Query = "page=2&sort=name%20asc"
+	}
+	return e
+}
+
+// Is this request a probe? Asked for every request of a day that is counted.
+func BenchmarkFindProbe(b *testing.B) {
+	events := make([]*Event, 4096)
+	for i := range events {
+		events[i] = probeEvent(i, 1)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		probeOf(events[i%len(events)])
+	}
+}
+
+// What the Suspicious view costs per stored day that is not in memory, like
+// BenchmarkEnsureDay.
+func BenchmarkProbesOfDay(b *testing.B) {
+	for _, name := range []string{"Counted", "Saved"} {
+		b.Run(name, func(b *testing.B) {
+			const perDay = 200000
+			st, err := NewStore(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.Close()
+			start := time.Now().UTC().AddDate(0, 0, -3).Truncate(24 * time.Hour).UnixMilli()
+			for i := 0; i < perDay; i++ {
+				st.Add(probeEvent(i, start+int64(i)*(dayMs/perDay)))
+			}
+			day := dayOf(start)
+			st.probesOf(context.Background(), day, true)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				st.mu.Lock()
+				delete(st.probeDays, day)
+				st.mu.Unlock()
+				if name == "Counted" {
+					os.Remove(st.probesPath(day))
+				}
+				if d := st.probesOf(context.Background(), day, true); len(d.items) < perDay/6 {
+					b.Fatalf("%d entries", len(d.items))
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(regularSize(st.probesPath(day)))/1024, "KB-saved")
+		})
+	}
+}
+
+// The Suspicious view over 31 days, as the page asks for it again and again:
+// 3,000 probes a day and 7,500 other requests of the same addresses.
+func BenchmarkMonthOfProbes(b *testing.B) {
+	st, err := NewStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	start := time.Now().UnixMilli()/dayMs*dayMs - 40*dayMs
+	const perDay = 10500
+	for d := int64(0); d < 31; d++ {
+		for i := 0; i < perDay; i++ {
+			e := probeEvent(i*5, start+d*dayMs+int64(i)*(dayMs/perDay))
+			if i%7 == 0 {
+				e.Path, e.Status = "/.env", 404
+			}
+			st.Add(e)
+		}
+	}
+	q := probeQuery{from: start, to: start + 31*dayMs, limit: 3, window: hourMs, ban: 24 * hourMs}
+	st.Probes(context.Background(), q) // brings the days into memory
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if r := st.Probes(context.Background(), q); r.Probes < 31*2900 || r.Ban.Lost == 0 {
+			b.Fatalf("%d probes", r.Probes)
+		}
+	}
+}

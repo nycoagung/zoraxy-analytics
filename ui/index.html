@@ -12,6 +12,10 @@
   <div class="title">
     <h1>Traffic Analytics</h1>
     <span id="live" class="live" role="status" title="Connection to the plugin"><i></i><span id="liveText">connecting</span></span>
+    <div class="seg" id="views" role="group" aria-label="View">
+      <button data-view="traffic">Traffic</button>
+      <button data-view="suspicious" title="Who is looking for weaknesses">Suspicious</button>
+    </div>
   </div>
   <div class="controls">
     <div class="seg" id="ranges" role="group" aria-label="Time range">
@@ -44,6 +48,7 @@
 <div id="frameNote" class="notice" role="status" hidden></div>
 <div id="notice" class="notice" role="status" hidden></div>
 
+<div id="traffic">
 <section class="tiles" id="tiles" aria-label="Key figures"></section>
 
 <section class="panel">
@@ -95,6 +100,76 @@
     <p id="feedEmpty" class="empty" hidden>No requests in this period.</p>
   </div>
 </section>
+</div>
+
+<div id="suspicious" hidden>
+<p id="pWait" class="empty">Reading the stored requests. After an update, a long period can take a minute the first time.</p>
+<div id="pBody" hidden>
+<section class="panel alarm" id="pLookPanel" hidden>
+  <h2 id="pLookTitle"></h2>
+  <p class="say">These probes asked for something no site should give away, and got a success status (2xx). That is not proof
+    of a leak: Zoraxy's log does not say what was sent. Open the path on that site in a private browser window to see what a stranger gets.</p>
+  <div class="tablewrap"><table id="pLook" aria-labelledby="pLookTitle"></table></div>
+  <p class="mapnote" id="pLookCut"></p>
+</section>
+<div id="pCalm" class="notice calm" hidden>No probe in this period got an answer that stands out.</div>
+<details class="panel" id="pPagePanel" hidden>
+  <summary id="pPageTitle"></summary>
+  <p class="say">These sites answered probes for several unrelated programs with a success status, as sites do that send their
+    start page for every address. A 200 for /.env is then most likely that page. It cannot be known for sure: the log does not say how
+    long an answer was, and a real file on such a site would look the same here.</p>
+  <div class="tablewrap"><table id="pPage" aria-labelledby="pPageTitle"></table></div>
+  <p class="mapnote" id="pPageCut"></p>
+</details>
+<details class="panel" id="pUnknownPanel" hidden>
+  <summary id="pUnknownTitle"></summary>
+  <p class="say">Here the success status says nothing. Either the probe was in the query or the user agent, and the page may have
+    ignored it. Or the address answers the same whether it is weak or not: WordPress answers batch calls with 207 also when it is up to date.</p>
+  <div class="tablewrap"><table id="pUnknown" aria-labelledby="pUnknownTitle"></table></div>
+  <p class="mapnote" id="pUnknownCut"></p>
+</details>
+<section class="tiles" id="pTiles" aria-label="Key figures"></section>
+<div id="pNotes" class="notice" hidden></div>
+<section class="panel">
+  <h2 id="pRowsTitle">Suspicious addresses</h2>
+  <p id="pNone" class="empty"></p>
+  <div id="pRowsPart" hidden>
+    <div class="tablewrap"><table id="pRows" aria-labelledby="pRowsTitle"></table></div>
+    <p class="mapnote" id="pRowsCut"></p>
+  </div>
+</section>
+<section class="panel">
+  <h2>What a ban would have done</h2>
+  <p class="say">A preview only. This plugin watches and cannot block anything.</p>
+  <div class="ban" role="group" aria-label="The ban to try">
+    <span>Ban an address after</span> <input type="number" id="banN" min="1" step="1" required aria-label="Number of probes">
+    <span>probes within</span> <input type="number" id="banMin" min="1" step="1" required aria-label="Within minutes">
+    <span>minutes, for</span> <input type="number" id="banH" min="1" step="1" required aria-label="For hours"> <span>hours</span>
+  </div>
+  <div class="tiles" id="pBanTiles"></div>
+  <p class="say">Ordinary requests are all those of a banned address that fit no pattern: of people and monitors, but also the
+    harmless part of a scan. The number lost is therefore the highest it can be.</p>
+  <p class="say" id="pBanBlocked" hidden></p>
+  <div id="pOrdinaryPart" hidden>
+    <h2 id="pOrdinaryTitle">Look at these first</h2>
+    <p class="say">These would lose far more ordinary requests than they sent probes, those from up to a day before the period
+      included. That is likely a person, a monitor or an address that several people share.</p>
+    <div class="tablewrap"><table id="pOrdinary" aria-labelledby="pOrdinaryTitle"></table></div>
+    <p class="mapnote" id="pOrdinaryCut"></p>
+  </div>
+</section>
+<section class="panel">
+  <h2 id="pOwnTitle">Your own addresses</h2>
+  <p class="say" id="pOwnNone">None are set. List your own addresses under "own_ips" in config.json in the plugin folder and restart the
+    plugin. They are then shown here and counted nowhere else on this page.</p>
+  <div id="pOwnPart" hidden>
+    <p class="say">Counted only here, not in the figures above.</p>
+    <div class="tablewrap"><table id="pOwn" aria-labelledby="pOwnTitle"></table></div>
+  </div>
+</section>
+<p class="mapnote" id="pList"></p>
+</div>
+</div>
 
 <footer>
   <div id="status"></div>
@@ -105,6 +180,7 @@
 <script src="chart.js"></script>
 <script src="map.js"></script>
 <script src="lists.js"></script>
+<script src="probes.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

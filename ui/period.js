@@ -1,7 +1,7 @@
 'use strict';
 // A period chosen by its start and end (a bar of the chart, a date range), and what every change of the view
 // goes through: filters, pause, changed(). Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 // ---------- a period chosen by its start and end ----------
 const isCustom = () => state.from > 0;
 // isOver: the numbers on show are final, so they need no more refreshing. The

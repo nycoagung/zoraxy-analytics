@@ -23,6 +23,7 @@ type Config struct {
 	Backfill          bool     `json:"backfill"`           // read existing log files on first start; default true
 	IgnoreHosts       []string `json:"ignore_hosts"`       // hostnames never recorded
 	IgnoreIPs         []string `json:"ignore_ips"`         // addresses / CIDRs never recorded
+	OwnIPs            []string `json:"own_ips"`            // addresses / CIDRs of the owner: never counted as suspicious
 	CityUpdate        bool     `json:"city_update"`        // download the city database and check weekly for a newer one; default true
 
 	// Err is set when config.json is there but cannot be used. Nothing is
@@ -48,6 +49,9 @@ func loadConfig(dir string) Config {
 			c.Err = badAddress("ignore_ips", c.IgnoreIPs)
 			if c.Err == "" {
 				c.Err = badAddress("trusted_proxies", c.TrustedProxies)
+			}
+			if c.Err == "" {
+				c.Err = badAddress("own_ips", c.OwnIPs)
 			}
 			if c.Err == "" {
 				c.Err = badHost("ignore_hosts", c.IgnoreHosts)

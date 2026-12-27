@@ -411,6 +411,47 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// The ban of the preview: so many probes, within so many minutes, for so many
+// hours. No longer than probeMemory, for that is how long ordinary requests
+// are kept after a probe.
+type banLimit struct{ usual, max int }
+
+var banN, banMin, banH = banLimit{3, 20}, banLimit{10, 60}, banLimit{24, int(probeMemory / hourMs)}
+
+func (l banLimit) read(s string) int {
+	if n, err := strconv.Atoi(s); err == nil && n >= 1 && n <= l.max {
+		return n
+	}
+	return l.usual
+}
+
+func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	win, name := parseWindow(r, now)
+	if badWindow(w, name) {
+		return
+	}
+	q := r.URL.Query()
+	n, minutes, hours := banN.read(q.Get("ban_n")), banMin.read(q.Get("ban_min")), banH.read(q.Get("ban_h"))
+	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: a.cfg.OwnIPs,
+		limit: n, window: int64(minutes) * 60000, ban: int64(hours) * hourMs})
+	writeJSON(w, r, struct {
+		*probeResult
+		Range    string         `json:"range"`
+		From     int64          `json:"from"`
+		To       int64          `json:"to"`
+		Bucket   int64          `json:"bucket"`
+		Now      int64          `json:"now"`
+		Final    bool           `json:"final"`
+		Rule     map[string]int `json:"rule"`
+		Patterns int            `json:"patterns"`
+		Date     string         `json:"patterns_date"`
+		Query    bool           `json:"store_query"`
+		Mask     bool           `json:"mask_ips"`
+	}{res, name, win.from, win.to, win.bucket, now.UnixMilli(), now.UnixMilli() >= win.end+settleMs,
+		map[string]int{"n": n, "min": minutes, "h": hours}, len(probeRules), probeDate, a.cfg.StoreQuery, a.cfg.MaskIPs})
+}
+
 func (a *App) handleLive(w http.ResponseWriter, r *http.Request) {
 	since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
 	limit := 200
@@ -580,6 +621,7 @@ func (a *App) routes() http.Handler {
 		mux.Handle(uiPath+"/api/"+p, a.ownHost(ownPage(secure(http.TimeoutHandler(getOnly(fn), apiTimeout, "timeout")))))
 	}
 	api("summary", a.handleSummary)
+	api("probes", a.handleProbes)
 	api("live", a.handleLive)
 	api("events", a.handleEvents)
 	api("status", a.handleStatus)

@@ -23,7 +23,7 @@ h1 { font-size: 18px; margin: 0; }
 h2 { font-size: 14px; margin: 0; font-weight: 600; }
 a { color: var(--accent); }
 .bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
-.title { display: flex; align-items: center; gap: 12px; }
+.title { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .live { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
@@ -184,3 +184,17 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12
 .maphint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--surface);
   border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font-size: 13px; pointer-events: none;
   box-shadow: 0 2px 8px rgba(0,0,0,.18); z-index: 2; }
+/* the Suspicious view */
+.alarm { border-left: 4px solid var(--crit); }
+.calm { border-left-color: var(--good); }
+#suspicious .mapnote:empty { display: none; }
+.say { color: var(--muted); margin: 6px 0 10px; max-width: 100ch; }
+details.panel summary { cursor: pointer; font-weight: 600; }
+td.wrap { white-space: normal; max-width: none; min-width: 180px; }
+.linkbtn { border: 0; background: none; color: var(--accent); font: inherit; padding: 0; cursor: pointer; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.linkbtn:hover { text-decoration: underline; }
+.ban { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-bottom: 12px; }
+.ban input { width: 64px; border: 1px solid var(--line); background: var(--surface); color: var(--text);
+  border-radius: 6px; padding: 5px 8px; font: inherit; }
+#pOrdinaryPart { margin-top: 14px; }

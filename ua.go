@@ -8,7 +8,10 @@ import (
 // Small user agent classifier. It is deliberately simple: the user agent is
 // client-supplied, so the result is a label, never a security decision.
 
-type uaInfo struct{ Dev, OS, Br, Bot string }
+type uaInfo struct {
+	Dev, OS, Br, Bot string
+	probe            *probeRule // it names a scanner tool, or holds code: see probes.go
+}
 
 // substring (lower case) -> display name. Order matters: first match wins.
 var botSigs = [][2]string{
@@ -67,6 +70,7 @@ func parseUA(ua string) uaInfo {
 		return info
 	}
 	info = classifyUA(ua)
+	info.probe = uaProbe(strings.ToLower(ua))
 	uaCache.Lock()
 	if len(uaCache.m) >= uaCacheMax {
 		clear(uaCache.m)

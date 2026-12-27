@@ -35,6 +35,9 @@ type Event struct {
 	Lang  string `json:"lang,omitempty"`  // first Accept-Language tag
 	Src   string `json:"src,omitempty"`   // log, sniff, both
 	Odd   bool   `json:"odd,omitempty"`   // log line was ambiguous (URI with spaces): method, path and user agent are uncertain
+	// Kept for the Suspicious view, only when the rest of the line no longer shows it.
+	Probe string `json:"pb,omitempty"`  // pattern (probeRule.id) that the query fitted before it was left out or masked
+	Own   bool   `json:"own,omitempty"` // the address was in own_ips before it was masked
 }
 
 // blockedClasses are requests Zoraxy rejected by its own rules.

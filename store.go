@@ -425,14 +425,21 @@ type Store struct {
 	used     map[string]int64    // loaded day -> when a view last asked for it
 	querying int                 // views now being answered from the hourly totals
 	skipSave map[string]int64    // day -> size of its events file when saving its totals did not work
-	saveErr  bool                // the last save of hourly totals failed
+	saveErr  bool                // the last save of a day's totals failed
 	loading  map[string]*[]Event // day being built -> events that arrived meanwhile
 	loadMu   sync.Mutex          // one day is built at a time
-	scans    chan struct{}       // limits file scans running at once
-	exports  chan struct{}       // one export at a time, so exports cannot starve the dashboard
-	Written  uint64
-	Dropped  uint64 // times unwritten lines were given up
-	LastErr  string
+
+	// for the Suspicious view (probeday.go)
+	probeDays  map[string]*probeDay
+	skipProbes map[string]int64 // like skipSave
+	probing    string           // day whose summary is being made
+	probeBuf   []Event          // events of that day that arrived meanwhile
+
+	scans   chan struct{} // limits file scans running at once
+	exports chan struct{} // one export at a time, so exports cannot starve the dashboard
+	Written uint64
+	Dropped uint64 // times unwritten lines were given up
+	LastErr string
 }
 
 // mark says: every byte of the open file before off was written before wall
@@ -447,6 +454,7 @@ func NewStore(dir string) (*Store, error) {
 	os.Chmod(dir, 0o700) // also when the folder was there already: it holds every visitor's address
 	s := &Store{dir: dir, locs: newCityLocs(), ring: make([]*Event, ringSize), hours: map[int64]*Agg{}, loaded: map[string]bool{},
 		used: map[string]int64{}, skipSave: map[string]int64{},
+		probeDays: map[string]*probeDay{}, skipProbes: map[string]int64{},
 		loading: map[string]*[]Event{}, scans: make(chan struct{}, maxScans), exports: make(chan struct{}, 1)}
 	s.preload()
 	return s, nil
@@ -633,6 +641,12 @@ func (s *Store) Add(e *Event) {
 	} else if buf := s.loading[day]; buf != nil {
 		*buf = append(*buf, *e)
 	}
+	if d := s.probeDays[day]; d != nil {
+		d.add(e)
+	}
+	if s.probing == day { // also when there is a summary: it is about to be replaced
+		s.probeBuf = append(s.probeBuf, *e)
+	}
 }
 
 // openLocked opens the file of fileDay for appending.
@@ -701,6 +715,7 @@ func (s *Store) discardLocked() {
 	s.marks = nil
 	s.Dropped++
 	s.forgetDay(s.fileDay)
+	delete(s.probeDays, s.fileDay)
 	if s.file != nil {
 		s.file.Close()
 		s.file = nil
@@ -740,24 +755,30 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 		if d < cut && d != s.fileDay {
 			os.Remove(s.path(d))
 			os.Remove(s.savedPath(d))
+			os.Remove(s.probesPath(d))
 			delete(s.skipSave, d)
+			delete(s.skipProbes, d)
+			delete(s.probeDays, d)
 			s.forgetDay(d)
 		}
 	}
 	// saved totals whose events file is gone, and what a save that was cut
 	// short left behind (one still being written is younger than that)
-	saved, _ := filepath.Glob(filepath.Join(s.dir, "hours-*"))
-	for _, n := range saved {
-		if strings.HasSuffix(n, ".tmp") {
-			if fi, err := os.Stat(n); err == nil && now.Sub(fi.ModTime()) > time.Hour {
-				os.Remove(n)
+	for _, kind := range []string{"hours-", "probes-"} {
+		saved, _ := filepath.Glob(filepath.Join(s.dir, kind+"*"))
+		for _, n := range saved {
+			if strings.HasSuffix(n, ".tmp") {
+				if fi, err := os.Stat(n); err == nil && now.Sub(fi.ModTime()) > time.Hour {
+					os.Remove(n)
+				}
+				continue
 			}
-			continue
-		}
-		d := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(n), "hours-"), ".json.gz")
-		if _, err := os.Stat(s.path(d)); os.IsNotExist(err) {
-			os.Remove(n)
-			delete(s.skipSave, d)
+			d := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(n), kind), ".json.gz")
+			if _, err := os.Stat(s.path(d)); os.IsNotExist(err) {
+				os.Remove(n)
+				delete(s.skipSave, d)
+				delete(s.skipProbes, d)
+			}
 		}
 	}
 }
@@ -1133,6 +1154,7 @@ func (s *Store) Stats() map[string]any {
 			saved++
 			savedSize += fi.Size()
 		}
+		size += regularSize(s.probesPath(d))
 	}
 	first := ""
 	if len(days) > 0 {

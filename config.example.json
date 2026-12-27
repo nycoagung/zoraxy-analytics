@@ -8,5 +8,6 @@
   "cloudflare_country": false,
   "trusted_proxies": [],
   "ignore_hosts": [],
-  "ignore_ips": []
+  "ignore_ips": [],
+  "own_ips": []
 }

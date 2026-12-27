@@ -1,6 +1,6 @@
 'use strict';
 // The status line, the refresh loop and the start of the page. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 // ---------- status line ----------
 function bytes(n) {
   const u = ['B', 'KB', 'MB', 'GB'];
@@ -52,17 +52,21 @@ async function refresh() {
   const gen = state.gen;
   try {
     const open = Object.keys(state.expanded);
-    const d = await api('summary', open.length ? { expand: open.join(',') } : null);
+    const traffic = state.view === 'traffic';
+    if (!traffic && shownGen !== gen) waitForProbes(gen);
+    const d = await (traffic ? api('summary', open.length ? { expand: open.join(',') } : null) : api('probes', probeParams()));
     if (gen !== state.gen) return; // the view changed meanwhile: do not draw the old one
     lastSummary = d;
     shownGen = gen;
     skew = d.now - Date.now();
     draw('dates', () => fillDates(), d);
     draw('period', renderPeriod, d);
-    draw('tiles', renderTiles, d);
-    draw('chart', renderChart, d);
-    draw('cards', renderCards, d);
-    draw('map', renderMap, d);
+    if (traffic) {
+      draw('tiles', renderTiles, d);
+      draw('chart', renderChart, d);
+      draw('cards', renderCards, d);
+      draw('map', renderMap, d);
+    } else draw('probes', renderProbes, d);
     $('live').className = 'live on';
     setText($('liveText'), isOver() ? 'history' : 'live');
     renderPaging(); // a chosen period that was still going on may have ended
@@ -84,6 +88,7 @@ function init() {
   initChart();
   initFeed();
   initDates();
+  initProbes();
   $('ranges').addEventListener('click', (ev) => {
     const r = ev.target.dataset.range;
     if (!r) return;
@@ -137,9 +142,11 @@ function init() {
     if (wasAway) { wasAway = false; back(); return; } // a frame gets no event when it is shown again
     if (feedFailed) loadFeed(); // also for a past period, which is otherwise not asked about again
     if (isOver()) return; // a past period does not change
-    if (isLive()) refresh();
-    else if (isCustom() && state.to - state.from <= 2 * HOUR_MS) { refresh(); loadFeed(); } // a short period still going on
-    else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // Day, Week, Month: twice a minute
+    // With a filter the Suspicious view is read from the files, a day and more of them: not every few seconds.
+    const slow = state.view === 'suspicious' && isFiltered();
+    if (isLive() && !slow) refresh();
+    else if (isCustom() && !slow && state.to - state.from <= 2 * HOUR_MS) { refresh(); loadFeed(); } // a short period still going on
+    else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // the others: twice a minute
   }, SUMMARY_EVERY);
   setInterval(() => { if (!away()) loadStatus(); }, STATUS_EVERY);
 }

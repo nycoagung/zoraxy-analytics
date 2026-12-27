@@ -1,6 +1,6 @@
 'use strict';
 // The tiles of key figures and the chart of requests over time. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 // ---------- tiles ----------
 function pct(n, total) { return total ? (100 * n / total).toFixed(n * 10 < total && n ? 1 : 0) + '%' : '0%'; }
 function renderTiles(d) {
@@ -218,7 +218,7 @@ function initChart() {
   c.addEventListener('blur', () => { if (chartKey !== null) { chartKey = null; markKey(); hideChartTip(); } });
   // redraw when the chart's own width changes (window, sidebar, zoom), once per frame
   const redraw = () => requestAnimationFrame(() => {
-    if (lastSummary && $('chart').clientWidth !== chartWidth) draw('chart', renderChart, lastSummary);
+    if (state.view === 'traffic' && lastSummary && $('chart').clientWidth !== chartWidth) draw('chart', renderChart, lastSummary);
   });
   if (window.ResizeObserver) new ResizeObserver(redraw).observe(c.parentNode);
   else window.addEventListener('resize', redraw);

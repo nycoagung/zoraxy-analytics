@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -98,26 +99,34 @@ func tailSum(path string, size int64) (sum string, ok bool) {
 
 var errSaved = errors.New("saved totals cannot be used")
 
-// decodeSaved reads saved totals and checks everything the rest of the code
-// relies on: the file may be damaged, or not ours at all.
-func decodeSaved(r io.Reader, day string) (*savedDay, error) {
+// decodeGzip reads one value from a saved file, of at most maxSavedBytes.
+func decodeGzip(r io.Reader, v any) error {
 	zr, err := gzip.NewReader(r)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var sv savedDay
 	lim := &io.LimitedReader{R: zr, N: maxSavedBytes}
 	dec := json.NewDecoder(lim)
-	if err := dec.Decode(&sv); err != nil {
-		return nil, err
+	if err := dec.Decode(v); err != nil {
+		return err
 	}
 	// To the end of the file: that is where its checksum is tested, and a
 	// file with more in it than a day can hold is not one of ours.
 	if _, err := io.Copy(io.Discard, io.MultiReader(dec.Buffered(), lim)); err != nil {
-		return nil, err
+		return err
 	}
 	if lim.N <= 0 {
-		return nil, errSaved
+		return errSaved
+	}
+	return nil
+}
+
+// decodeSaved reads saved totals and checks everything the rest of the code
+// relies on: the file may be damaged, or not ours at all.
+func decodeSaved(r io.Reader, day string) (*savedDay, error) {
+	var sv savedDay
+	if err := decodeGzip(r, &sv); err != nil {
+		return nil, err
 	}
 	start := dayStart(day)
 	if sv.V != savedVersion || sv.Day != day || sv.Caps != capsSig || sv.Size <= 0 || sv.Hours == nil || len(sv.Hours) > 24 || len(sv.Locs) > maxCityLocs {
@@ -202,14 +211,19 @@ func (s *Store) saveDay(day string, size int64, hours map[int64]*Agg) {
 			}
 		}
 	}
-	tmp := s.savedPath(day) + ".tmp"
+	s.writeSaved(s.savedPath(day), day, &sv)
+}
+
+// writeSaved writes a saved file whole or not at all.
+func (s *Store) writeSaved(path, day string, v any) {
+	tmp := path + ".tmp"
 	err := func() error {
 		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
 		}
 		zw, _ := gzip.NewWriterLevel(f, gzip.BestSpeed)
-		err = json.NewEncoder(zw).Encode(&sv)
+		err = json.NewEncoder(zw).Encode(v)
 		if cerr := zw.Close(); err == nil {
 			err = cerr
 		}
@@ -217,7 +231,7 @@ func (s *Store) saveDay(day string, size int64, hours map[int64]*Agg) {
 			err = cerr
 		}
 		if err == nil {
-			err = os.Rename(tmp, s.savedPath(day))
+			err = os.Rename(tmp, path)
 		}
 		return err
 	}()
@@ -228,7 +242,7 @@ func (s *Store) saveDay(day string, size int64, hours map[int64]*Agg) {
 	if err != nil {
 		os.Remove(tmp)
 		if !said { // say it once, not for every day
-			logf("cannot save the hourly totals of %s (they are counted again when needed): %v", day, err)
+			logf("cannot save the totals of %s (they are counted again when needed): %v", day, err)
 		}
 	}
 }
@@ -272,6 +286,7 @@ func (s *Store) countDay(ctx context.Context, day string, size int64, save bool)
 func (s *Store) evictIdle(now int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.forgetProbes(now)
 	if s.querying > 0 {
 		// A long view over many days builds them one after another; the
 		// first must still be there when the last is done.
@@ -286,43 +301,53 @@ func (s *Store) evictIdle(now int64) {
 
 // saveEndedDay saves the totals of one ended day that has none, or whose
 // events file changed since (the newest such day first), and reports whether
-// it found one. The day is not brought into memory. A file that was written
-// in the last quietMs is left for later: late requests come in bursts.
+// it found one. The day is not brought into memory.
 func (s *Store) saveEndedDay(ctx context.Context, now time.Time) bool {
+	return s.saveEnded(ctx, now, true, s.skipSave, func(day string, ev os.FileInfo) bool {
+		sv, err := os.Stat(s.savedPath(day))
+		return err == nil && !sv.ModTime().Before(ev.ModTime())
+	}, func(day string, size int64) bool {
+		_, ok := s.countDay(ctx, day, size, true)
+		return ok
+	})
+}
+
+// saveEnded calls count for the first ended day whose saved file does not fit
+// its events file, and reports whether that made one that does. A file that
+// was written in the last quietMs is left for later: late requests come in
+// bursts. skip remembers the days where it did not work.
+func (s *Store) saveEnded(ctx context.Context, now time.Time, newestFirst bool, skip map[string]int64,
+	fits func(day string, ev os.FileInfo) bool, count func(day string, size int64) bool) bool {
 	today := dayOf(now.UnixMilli())
 	first := dayOf(now.UnixMilli() - saveKeepDays*dayMs)
 	days := s.days()
-	for i := len(days) - 1; i >= 0; i-- {
-		day := days[i]
+	if newestFirst {
+		slices.Reverse(days)
+	}
+	for _, day := range days {
 		if day >= today || day < first {
 			continue
 		}
 		ev, err := os.Stat(s.path(day))
-		if err != nil || ev.Size() == 0 || now.Sub(ev.ModTime()) < quietMs*time.Millisecond {
-			continue
-		}
-		if sv, err := os.Stat(s.savedPath(day)); err == nil && !sv.ModTime().Before(ev.ModTime()) {
+		if err != nil || ev.Size() == 0 || now.Sub(ev.ModTime()) < quietMs*time.Millisecond || fits(day, ev) {
 			continue
 		}
 		s.loadMu.Lock() // one day is counted at a time, here or for a view
 		s.mu.Lock()
 		clean := s.flushLocked() == nil || day != s.fileDay
 		size := regularSize(s.path(day))
-		tried := s.skipSave[day] == size
+		tried := skip[day] == size
 		s.mu.Unlock()
 		done := false
-		if clean && size > 0 && !tried {
-			if _, ok := s.countDay(ctx, day, size, true); ok {
-				sv, err := os.Stat(s.savedPath(day))
-				done = err == nil && !sv.ModTime().Before(ev.ModTime())
-				s.mu.Lock()
-				if delete(s.skipSave, day); !done {
-					// The file ends inside a line, or the disk refused. Counting
-					// it again every minute would change nothing; wait for it to grow.
-					s.skipSave[day] = size
-				}
-				s.mu.Unlock()
+		if clean && size > 0 && !tried && count(day, size) {
+			done = fits(day, ev)
+			s.mu.Lock()
+			if delete(skip, day); !done {
+				// The file ends inside a line, or the disk refused. Counting
+				// it again every minute would change nothing; wait for it to grow.
+				skip[day] = size
 			}
+			s.mu.Unlock()
 		}
 		s.loadMu.Unlock()
 		if done {
@@ -343,6 +368,7 @@ func (s *Store) Maintain(ctx context.Context) {
 		case now := <-tick.C:
 			s.evictIdle(now.UnixMilli())
 			s.saveEndedDay(ctx, now)
+			s.saveEndedProbes(ctx, now)
 		}
 	}
 }

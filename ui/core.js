@@ -42,9 +42,10 @@ const framed = window.self !== window.top;
 // expanded: card dimension -> true. gen counts view changes, so an answer to a
 // request made for an earlier view can be told apart and dropped. from and to
 // (ms, to not included) are a period chosen by a bar of the chart or by dates;
-// 0 while a range is on show, and range and shift are then the view to go back to.
-const state = { range: '30m', shift: 0, from: 0, to: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
-let lastSummary = null;  // the summary on show
+// 0 while a range is on show, and range and shift are then the view to go back to. view is 'traffic' or
+// 'suspicious'; ban is the ban its preview tries, null for the usual one (see probes.js).
+const state = { view: 'traffic', ban: null, range: '30m', shift: 0, from: 0, to: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
+let lastSummary = null;  // the summary on show; in the Suspicious view its answer, which has the period but no series
 let shownGen = -1;       // the view (state.gen) that lastSummary is for
 let skew = 0;            // ms the plugin's clock is ahead of this browser's
 const serverNow = () => Date.now() + skew;
@@ -125,6 +126,8 @@ function label(dim, k) {
 // ---------- state in the URL fragment, so a reload keeps the view ----------
 function saveHash() {
   const p = new URLSearchParams();
+  if (state.view !== 'traffic') p.set('view', state.view);
+  if (state.ban) p.set('ban', state.ban.join('-'));
   p.set('range', state.range);
   if (state.shift) p.set('shift', state.shift);
   if (isCustom()) { p.set('from', state.from); p.set('to', state.to); }
@@ -144,6 +147,8 @@ function cutKey(s) {
 }
 function loadHash() {
   const p = new URLSearchParams(location.hash.slice(1));
+  if (p.get('view') === 'suspicious') state.view = 'suspicious';
+  state.ban = banOf((p.get('ban') || '').split('-').map(Number));
   if (Object.hasOwn(RANGE_LABEL, p.get('range'))) state.range = p.get('range');
   state.shift = Math.min(MAX_SHIFT, Math.max(0, parseInt(p.get('shift') || '0', 10) || 0));
   const from = Number(p.get('from')), to = Number(p.get('to'));
@@ -172,6 +177,11 @@ const api = (path, extra) => getJSON('api/' + path + '?' + query(extra), viewCtl
 
 // ---------- header, chips ----------
 function renderControls() {
+  const traffic = state.view === 'traffic';
+  for (const b of $('views').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.view === state.view));
+  $('traffic').hidden = $('export').hidden = !traffic;
+  $('suspicious').hidden = traffic;
+  renderProbeControls();
   for (const b of $('ranges').querySelectorAll('button[data-range]')) {
     b.setAttribute('aria-pressed', String(!isCustom() && b.dataset.range === state.range));
   }
@@ -207,4 +217,5 @@ function renderPaging() {
   $('next').disabled = isCustom() ? state.to > now : state.shift === 0;
   $('prev').disabled = isCustom() ? keptDays > 0 && state.from <= now - keptDays * DAY_MS : state.shift >= MAX_SHIFT;
 }
+const isFiltered = () => state.q !== '' || Object.keys(state.filters).length > 0;
 const isLive = () => !isCustom() && state.shift === 0 && (state.range === '30m' || state.range === '1h');
