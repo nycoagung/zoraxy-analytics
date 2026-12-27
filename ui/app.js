@@ -14,7 +14,7 @@ async function loadStatus() {
     const p = s.pipeline;
     keptDays = s.config.retention_days || 0;
     const parts = ['Plugin ' + s.version + (s.zoraxy ? ' on Zoraxy ' + s.zoraxy : ''),
-      nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs) + ' requests seen with headers',
+      nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs - p.copies) + ' requests seen with headers',
       s.store.days + ' days stored (' + bytes(s.store.bytes) + '), kept ' + s.config.retention_days + ' days'];
     if (!s.geo.ready) parts.push('country database still loading');
     const c = s.city || {};

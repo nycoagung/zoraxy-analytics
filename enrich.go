@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"hash/maphash"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -88,6 +89,9 @@ type sniffed struct {
 	host, method, path, query, ua, proto  string
 	key                                   string // its place in Pipeline.pending
 	done                                  bool   // no longer pending
+	sum                                   uint64 // of the whole call, to know a copy of it (0: not known)
+	gap                                   time.Duration
+	copied                                bool // taken for a copy of the request that came gap before it
 	hport                                 int
 	referer, lang, cfIP, cfCC, cfRay, xff string
 	xfProto, cfVisitor                    string
@@ -156,12 +160,15 @@ func forwardedFor(h map[string][]string) string {
 	return lastHops(out)
 }
 
+// sumSeed is drawn anew at every start; the sums are kept in memory only.
+var sumSeed = maphash.MakeSeed()
+
 func decodeSniff(body []byte) (*sniffed, error) {
 	var p sniffPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return nil, err
 	}
-	s := &sniffed{at: time.Now(), method: strings.ToUpper(clip(p.Method, maxMethod)),
+	s := &sniffed{at: time.Now(), sum: maphash.Bytes(sumSeed, body), method: strings.ToUpper(clip(p.Method, maxMethod)),
 		proto: clip(p.Proto, 12), ua: hdr(p.Header, "User-Agent", maxField)}
 	s.path, s.query = splitURI(p.RequestURI) // cut exactly as a log line's URI is, so the two can be joined
 	s.host, s.hport = splitHostPort(p.Host)
@@ -206,8 +213,8 @@ type Pipeline struct {
 	nhalves   int
 
 	// counters for the status page
-	LogLines, Sniffs, Joined, Unlogged, Hidden, Untrusted, Ignored, Evicted, BadSniffs uint64
-	LastLog, LastSniff                                                                 int64
+	LogLines, Sniffs, Joined, Unlogged, Hidden, Untrusted, Ignored, Evicted, BadSniffs, Copies uint64
+	LastLog, LastSniff                                                                         int64
 }
 
 const (
@@ -219,6 +226,16 @@ const (
 	// Zoraxy writes the log line when the response ends, so on hosts that do
 	// log, a download or stream may take hours to get its line.
 	pendingWaitLogged = 6 * time.Hour
+
+	// A host with several tags that have this plugin: Zoraxy offers each of its
+	// requests once per tag, one call after the other. The calls are the same
+	// byte for byte, but so are the requests of a client that repeats itself on
+	// one connection, and those can follow as fast. On a host that logs, the
+	// lines tell: a call taken for a copy waits copyWait for a line of its own,
+	// after which it was one. Without lines only the time is left, and a call
+	// within copyGap is a copy (under load they came up to 8 ms apart).
+	copyWait = 30 * time.Second
+	copyGap  = 20 * time.Millisecond
 
 	// Zoraxy writes two lines for a request it refuses for the rate limit:
 	// "ratelimit" 429 without the host, and "host" 307 with it. Each waits
@@ -281,6 +298,9 @@ func (p *Pipeline) OnSniff(s *sniffed) {
 		p.queue = p.queue[1:]
 		if !old.done {
 			p.unpend(old)
+			if p.isCopy(old) {
+				continue
+			}
 			p.Evicted++
 			if !p.logs(old.host) {
 				unlogged = append(unlogged, old)
@@ -288,7 +308,19 @@ func (p *Pipeline) OnSniff(s *sniffed) {
 		}
 	}
 	s.key = joinKey(s.host, s.method, s.path, s.query)
-	p.pending[s.key] = append(p.pending[s.key], s)
+	list := p.pending[s.key]
+	for i := len(list) - 1; i >= 0 && s.sum != 0; i-- {
+		// Not from another copy: a third tag's call belongs to the first one's,
+		// and the next request of a program that repeats itself does not.
+		if c := list[i]; c.sum == s.sum && !(c.copied && c.gap < copyGap) {
+			if s.gap = s.at.Sub(c.at); s.gap < copyWait {
+				s.copied = true
+				p.Copies++
+			}
+			break
+		}
+	}
+	p.pending[s.key] = append(list, s)
 	p.queue = append(p.queue, s)
 	p.npending++
 	if len(p.queue) > 2*p.npending+1024 { // mostly joined entries: drop them
@@ -305,6 +337,12 @@ func (p *Pipeline) OnSniff(s *sniffed) {
 	for _, old := range unlogged {
 		p.finishUnlogged(old)
 	}
+}
+
+// isCopy reports whether s, which got no log line, is another request offered
+// a second time. The caller holds p.mu.
+func (p *Pipeline) isCopy(s *sniffed) bool {
+	return s.copied && (s.gap < copyGap || p.logs(s.host))
 }
 
 // finishUnlogged records a sniffed request that has no access log line.
@@ -380,7 +418,10 @@ func (p *Pipeline) OnLogLine(e *Event, rawURI string) {
 	// request that fits it. Where everybody arrives through one proxy address,
 	// equal requests of different visitors fit equally, and they do not always
 	// end in the order they began: one with the line's user agent goes first.
+	// Of those that are left, one that was taken for a copy goes last; if a
+	// line needs it, it was none.
 	var s *sniffed
+	best := -1
 	path, query := splitURI(rawURI)
 	lt := time.UnixMilli(e.T)
 	for _, c := range p.pending[joinKey(e.Host, e.Method, path, query)] {
@@ -390,17 +431,26 @@ func (p *Pipeline) OnLogLine(e *Event, rawURI string) {
 		if e.IP != "" && c.zip != "" && e.IP != c.zip {
 			continue
 		}
-		if s == nil {
-			s = c
-		}
+		fits := 0
 		if c.ua == e.UA {
-			s = c
+			fits = 2
+		}
+		if !c.copied {
+			fits++
+		}
+		if fits > best {
+			s, best = c, fits
+		}
+		if best == 3 {
 			break
 		}
 	}
 	if s != nil {
 		p.unpend(s)
 		p.Joined++
+		if s.copied {
+			p.Copies--
+		}
 	}
 	p.mu.Unlock()
 	p.finish(e, s)
@@ -474,6 +524,7 @@ func (p *Pipeline) SweepUnlogged() { p.sweep(time.Now(), true) }
 
 func (p *Pipeline) sweep(now time.Time, last bool) {
 	var old []*sniffed
+	copies := 0
 	p.mu.Lock()
 	nowMs := now.UnixMilli()
 	for h, at := range p.hostLogAt { // hosts that stopped logging make room for new ones
@@ -485,16 +536,26 @@ func (p *Pipeline) sweep(now time.Time, last bool) {
 		keep := list[:0]
 		for _, s := range list {
 			wait := pendingWait
-			if p.logs(s.host) {
+			isCopy := p.isCopy(s)
+			if isCopy {
+				wait = copyWait
+			} else if p.logs(s.host) {
 				wait = pendingWaitLogged
 			} else if last {
 				wait = -1
 			}
-			if now.Sub(s.at) > wait {
+			switch {
+			case now.Sub(s.at) <= wait:
+				keep = append(keep, s)
+			case isCopy:
+				s.done = true
+				copies++
+			default:
 				s.done = true
 				old = append(old, s)
-			} else {
-				keep = append(keep, s)
+				if s.copied {
+					p.Copies--
+				}
 			}
 		}
 		for i := len(keep); i < len(list); i++ {
@@ -506,7 +567,7 @@ func (p *Pipeline) sweep(now time.Time, last bool) {
 			p.pending[key] = keep
 		}
 	}
-	p.npending -= len(old)
+	p.npending -= len(old) + copies
 	p.Unlogged += uint64(len(old))
 	p.mu.Unlock()
 	for _, s := range old {
@@ -755,5 +816,5 @@ func (p *Pipeline) Counters() map[string]any {
 	defer p.mu.Unlock()
 	return map[string]any{"log_lines": p.LogLines, "sniffs": p.Sniffs, "joined": p.Joined,
 		"unlogged": p.Unlogged, "hidden_client": p.Hidden, "ignored": p.Ignored, "evicted": p.Evicted, "bad_sniffs": p.BadSniffs,
-		"pending": p.npending, "last_log": p.LastLog, "last_sniff": p.LastSniff, "untrusted_proxy": p.Untrusted}
+		"copies": p.Copies, "pending": p.npending, "last_log": p.LastLog, "last_sniff": p.LastSniff, "untrusted_proxy": p.Untrusted}
 }

@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	version     = "1.8.0"
+	version     = "1.8.1"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	projectURL  = "https://github.com/nycoagung/zoraxy-analytics"
 	sniffPath   = "/d_sniff"

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.1
+
+- A host with two or more tags that all have this plugin was counted twice or
+  more: Zoraxy offers each of its requests to the plugin once per tag, and
+  every call after the first was stored as a request without an access log
+  line ("unlogged"). It is now one request. Days stored before keep the
+  double entries until they are older than `retention_days`.
+
 ## 1.8.0
 
 A review of the whole project: what it found, fixed.
