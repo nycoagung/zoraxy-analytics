@@ -24,6 +24,7 @@ async function loadStatus() {
     const notes = [];
     if (s.config.error) notes.push('Nothing is being recorded: config.json in the plugin folder cannot be read (' + s.config.error + '). Fix the file, then restart the plugin.');
     else if (s.config.warning) notes.push('config.json in the plugin folder: ' + s.config.warning + '. That setting is ignored; check its spelling.');
+    if (!s.config.error && s.config.ban_error) notes.push('The ban is off, because a setting in config.json in the plugin folder cannot be used (' + s.config.ban_error + '). Correct it there and restart the plugin' + (numberWrong(s.config.ban_error) ? ', or set the numbers here, under Suspicious.' : '.'));
     if (p.untrusted_proxy > 0) notes.push('Some requests come through a proxy that Zoraxy trusts but this plugin does not, so they show the proxy address. Add that proxy to "trusted_proxies" in config.json in the plugin folder, then restart the plugin.');
     if (!s.config.error && !s.log.found) notes.push('The Zoraxy access log was not found in ' + s.log.dir + (s.log.error ? ' (' + s.log.error + ')' : '') + '. Set "log_dir" in config.json in the plugin folder, then restart the plugin.');
     if (s.log.catching_up) notes.push('Reading older log files. History is still filling in.');

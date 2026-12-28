@@ -7,7 +7,6 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -412,26 +411,12 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// A ban: so many probes, within so many minutes, for so many hours. No longer
-// than probeMemory, for that is how long ordinary requests are kept after a
-// probe, and the preview needs them.
-type banLimit struct{ usual, max int }
-
-var banN, banMin, banH = banLimit{3, 20}, banLimit{10, 60}, banLimit{24, int(probeMemory / hourMs)}
-
 // read returns the number of a query, or without a good one that of config.json.
 func (l banLimit) read(s string, set int) int {
 	if n, err := strconv.Atoi(s); err == nil && l.bad("", n) == "" {
 		return n
 	}
 	return set
-}
-
-func (l banLimit) bad(setting string, n int) string {
-	if n >= 1 && n <= l.max {
-		return ""
-	}
-	return fmt.Sprintf("%s: %d is not between 1 and %d", setting, n, l.max)
 }
 
 func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
@@ -441,9 +426,11 @@ func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	c := a.cfg
+	c := a.pipe.bans.settings()
 	c.BanProbes, c.BanMinutes, c.BanHours = banN.read(q.Get("ban_n"), c.BanProbes), banMin.read(q.Get("ban_min"), c.BanMinutes), banH.read(q.Get("ban_h"), c.BanHours)
-	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: c.OwnIPs, banRule: c.banRule(), skip: a.pipe.bans.skip, safe: a.pipe.bans.safe})
+	rule := c.banRule()
+	rule.ban = min(rule.ban, probeMemory) // so long are ordinary requests kept after a probe
+	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: a.cfg.OwnIPs, banRule: rule, skip: hostSet(c.BanSkipHosts), safe: a.pipe.bans.safe})
 	writeJSON(w, r, struct {
 		*probeResult
 		Range    string         `json:"range"`
@@ -590,7 +577,7 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"geo":  map[string]any{"ready": ready, "ranges": n, "source": src},
 		"city": a.city.Status(),
 		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "cloudflare_country": a.cfg.CloudflareCountry, "city_update": a.cfg.CityUpdate,
-			"error": a.cfg.Err, "warning": a.cfg.Warn},
+			"error": a.cfg.Err, "ban_error": a.pipe.bans.wrong(), "warning": a.cfg.Warn},
 	})
 }
 
@@ -643,6 +630,7 @@ func (a *App) routes() http.Handler {
 	api("status", a.handleStatus)
 	api("bans", a.handleBans)
 	mux.Handle(uiPath+"/api/unban", a.ownHost(ownPage(secure(http.HandlerFunc(a.handleUnban)))))
+	mux.Handle(uiPath+"/api/settings", a.ownHost(ownPage(secure(http.HandlerFunc(a.handleSettings)))))
 	mux.Handle(uiPath+"/api/export.csv", a.ownHost(ownPage(secure(getOnly(a.handleExport)))))
 	mux.HandleFunc(sniffPath+"/", a.handleSniff)
 	mux.HandleFunc(ingressPath+"/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })

@@ -116,6 +116,7 @@
 <section class="panel" id="pBans" hidden>
   <h2 id="pBansTitle" tabindex="-1"></h2>
   <p class="say" id="pBansRule"></p>
+  <div class="ban" id="pSwitch" hidden><button class="btn" id="banSwitch"></button></div>
   <p id="pBansSaid" role="status"></p>
   <div class="tablewrap" id="pBanScroll"><table id="pBanList" aria-labelledby="pBansTitle"></table></div>
   <p class="mapnote" id="pBansCut"></p>
@@ -153,15 +154,22 @@
 </section>
 <section class="panel">
   <h2>What a ban would have done</h2>
-  <p class="say">Try another ban on the requests of this period. This is a preview: nothing changes until you write the numbers into
-    config.json ("ban_probes", "ban_minutes" and "ban_hours"). What the ban now on has refused is counted as if it had got through.
+  <p class="say">Try other numbers on the requests of this period. This is a preview: nothing changes until you press
+    "Use these numbers". What the ban now on has refused is counted as if it had got through.
     It may show more bans than there would be: some probes do not count for the ban, for example those that a web page made a browser
     send, but the stored requests do not tell which.</p>
   <div class="ban" role="group" aria-label="The ban to try">
     <span>Ban an address after</span> <input type="number" id="banN" min="1" step="1" required aria-label="Number of probes">
     <span>probes within</span> <input type="number" id="banMin" min="1" step="1" required aria-label="Within minutes">
     <span>minutes, for</span> <input type="number" id="banH" min="1" step="1" required aria-label="For hours"> <span>hours</span>
+    <button class="btn" id="banSave" disabled>Use these numbers</button>
   </div>
+  <p id="banSaid" role="status"></p>
+  <p class="say" id="pBanDay" hidden>This preview reckons with 24 hours at most, because ordinary requests are kept for only a day after a
+    probe. A longer ban stops more, and can also cost more ordinary requests.</p>
+  <div id="pBanPart">
+  <p id="pBanWait" class="empty" hidden>Reading the stored requests.</p>
+  <div id="pBanFigures">
   <div class="tiles" id="pBanTiles"></div>
   <p class="say">Ordinary requests are all those of a banned address that fit no pattern: of people and monitors, but also the
     harmless part of a scan. The number lost is therefore the highest it can be.</p>
@@ -173,6 +181,8 @@
       even one that also reads the whole site.</p>
     <div class="tablewrap"><table id="pOrdinary" aria-labelledby="pOrdinaryTitle"></table></div>
     <p class="mapnote" id="pOrdinaryCut"></p>
+  </div>
+  </div>
   </div>
 </section>
 <section class="panel">

@@ -111,7 +111,7 @@ func newTestPipe(t *testing.T) (*Pipeline, *Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{StoreQuery: true, RetentionDays: 90}
+	cfg := Config{StoreQuery: true, RetentionDays: 90, BanSettings: usualBan}
 	return NewPipeline(cfg, &GeoDB{}, nil, st), st
 }
 

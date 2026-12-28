@@ -54,13 +54,14 @@ const bannedClass = "plugin-deny:" + pluginID + ":" + denyReason
 const (
 	offConfig = "config" // auto_ban is false
 	offError  = "error"  // config.json cannot be read
+	offWrong  = "wrong"  // one of its settings cannot be used
 	offZoraxy = "zoraxy" // too old to refuse anything
 )
 
 // banRule is when a ban begins and how long it lasts.
 type banRule struct {
 	limit       int   // this many different probes
-	window, ban int64 // within this time, for this long (at most a day)
+	window, ban int64 // within this time, for this long
 }
 
 // countsForBan says whether a pattern may ban. Those that a site's own pages
@@ -134,9 +135,11 @@ type banRow struct {
 	Person   bool       `json:"person,omitempty"`
 }
 
-// over reports whether a ban has ended. One that would last longer than any
-// can began while the clock was ahead.
-func (r *banRow) over(now int64) bool { return now >= r.Until || r.Until-now > dayMs+hourMs }
+// over reports whether a ban has ended. One that is still to come began while
+// the clock was ahead.
+func (r *banRow) over(now int64) bool {
+	return now >= r.Until || r.From-now > hourMs || r.Until-r.From > int64(banH.max)*hourMs
+}
 
 type banList struct {
 	On   bool     `json:"on"`
@@ -147,13 +150,16 @@ type banList struct {
 }
 
 type Bans struct {
-	cfg  Config
-	rule banRule
-	geo  *GeoDB
-	safe []netip.Prefix  // never banned: the owner's, ignored ones, proxies
-	skip map[string]bool // sites without the ban
+	cfg    Config // of the start; its BanSettings and BanErr change with Set
+	geo    *GeoDB
+	safe   []netip.Prefix // never banned: the owner's, ignored ones, proxies
+	zoraxy string
+
+	disk sync.Mutex // one at a time changes the file; taken before mu
 
 	mu      sync.Mutex
+	rule    banRule
+	skip    map[string]bool // sites without the ban
 	off     string
 	path    string // "": kept in memory only
 	bans    map[netip.Addr]*banRow
@@ -165,7 +171,7 @@ type Bans struct {
 }
 
 func NewBans(cfg Config, geo *GeoDB, trusted []netip.Prefix) *Bans {
-	b := &Bans{cfg: cfg, rule: cfg.banRule(), geo: geo, off: offConfig, skip: hostSet(cfg.BanSkipHosts), bans: map[netip.Addr]*banRow{}, watched: map[netip.Addr]*banCount{}}
+	b := &Bans{cfg: cfg, geo: geo, off: offConfig, bans: map[netip.Addr]*banRow{}, watched: map[netip.Addr]*banCount{}}
 	b.safe = slices.Concat(parsePrefixes(cfg.OwnIPs), parsePrefixes(cfg.IgnoreIPs), parsePrefixes(cloudflareRanges), trusted)
 	return b
 }
@@ -173,26 +179,61 @@ func NewBans(cfg Config, geo *GeoDB, trusted []netip.Prefix) *Bans {
 // Open begins to ban, when config.json and this Zoraxy allow it, and goes on
 // with the bans of the last run.
 func (b *Bans) Open(zoraxy string) {
+	b.disk.Lock()
+	defer b.disk.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.zoraxy = zoraxy
+	b.begin(true)
+}
+
+// Set puts other settings in force. A ban that is running keeps its end.
+func (b *Bans) Set(s BanSettings) {
+	b.disk.Lock()
+	defer b.disk.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	stood := b.off == offWrong // the bans of the last run are still to be read
+	b.cfg.BanSettings, b.cfg.BanErr = s, ""
+	b.begin(stood)
+}
+
+// begin follows the settings; read says whether the file holds bans that are
+// not in memory yet. The caller holds both locks.
+func (b *Bans) begin(read bool) {
+	b.rule, b.skip = b.cfg.banRule(), hostSet(b.cfg.BanSkipHosts)
 	path := filepath.Join(b.cfg.DataDir, "bans.json")
 	b.off, b.path = "", ""
 	switch {
 	case b.cfg.Err != "": // decides nothing, so the bans stay for the next start
 		b.off = offError
 		return
+	case b.cfg.BanErr != "": // the same, but mask_ips is known
+		if b.off = offWrong; !b.cfg.MaskIPs {
+			return
+		}
+	case !canRefuse(b.zoraxy): // before the next: the page can change that one, and it would not help
+		b.off = offZoraxy
 	case !b.cfg.AutoBan:
 		b.off = offConfig
-	case !canRefuse(zoraxy):
-		b.off = offZoraxy
+	}
+	if b.off != "" {
+		clear(b.bans)
+		clear(b.watched)
+		b.changed = true // should the file stay, the next save after switching on empties it
 	}
 	if b.off != "" || b.cfg.MaskIPs { // no full address may be left on the disk
-		os.Remove(path)
-		os.Remove(path + ".tmp")
+		for _, file := range []string{path, path + ".tmp"} {
+			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+				logf("cannot remove the saved bans: %v", err)
+			}
+		}
 		return
 	}
 	b.path = path
-	b.load(time.Now().UnixMilli())
+	if read {
+		b.load(time.Now().UnixMilli())
+	}
 }
 
 // canRefuse says whether this Zoraxy knows the answer that refuses a request.
@@ -239,6 +280,8 @@ func (b *Bans) load(now int64) {
 // Save writes the bans when something changed and it is time to. last is the
 // save at the end, which waits for nothing.
 func (b *Bans) Save(last bool) {
+	b.disk.Lock()
+	defer b.disk.Unlock()
 	now := time.Now()
 	b.mu.Lock()
 	wait := saveFigsEvery
@@ -461,7 +504,7 @@ func (b *Bans) List() banList {
 
 // Refuses decides about a request that Zoraxy asks about, after OnSniff.
 func (p *Pipeline) Refuses(s *sniffed) bool {
-	if p.bans.Off() != "" || p.ignHost[s.host] || p.bans.skip[s.host] {
+	if p.ignHost[s.host] || !p.bans.holds(s.host) {
 		return false
 	}
 	ip, via := p.client(s)
@@ -487,7 +530,7 @@ func (p *Pipeline) Refuses(s *sniffed) bool {
 // answered counts a request whose answer was "not found". The address of a
 // line without a request is Zoraxy's opinion and is not enough for a ban.
 func (p *Pipeline) answered(e *Event, s *sniffed) {
-	if !gone(uint16(e.Status)) || p.bans.Off() != "" || p.bans.skip[s.host] || strings.HasPrefix(e.Via, "proxy (") || s.doubtful(e.IP, e.Via) {
+	if !gone(uint16(e.Status)) || !p.bans.holds(s.host) || strings.HasPrefix(e.Via, "proxy (") || s.doubtful(e.IP, e.Via) {
 		return
 	}
 	if r, _ := findProbe(s.path, s.query, s.ua); r != nil && r.when == notFound {
@@ -544,38 +587,44 @@ func (s *sniffed) forOthers(ip, via string) bool {
 	return false
 }
 
-func (b *Bans) Off() string {
+// holds reports whether the ban is on for a site.
+func (b *Bans) holds(host string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.off
+	return b.off == "" && !b.skip[host]
+}
+
+// settings returns those in force.
+func (b *Bans) settings() BanSettings {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cfg.BanSettings
+}
+
+// wrong says which setting of the ban cannot be used, or returns "".
+func (b *Bans) wrong() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cfg.BanErr
 }
 
 func (a *App) handleBans(w http.ResponseWriter, r *http.Request) {
-	c := a.pipe.bans.cfg
+	c := a.pipe.bans.settings()
 	writeJSON(w, r, struct {
 		banList
 		Rule map[string]int `json:"rule"`
 		CSRF string         `json:"csrf"` // Zoraxy lets a POST through only with this
 		Now  int64          `json:"now"`
-	}{a.pipe.bans.List(), map[string]int{"n": c.BanProbes, "min": c.BanMinutes, "h": c.BanHours}, r.Header.Get("X-Zoraxy-Csrf"), time.Now().UnixMilli()})
+		Why  string         `json:"wrong,omitempty"` // with offWrong: which setting
+	}{a.pipe.bans.List(), map[string]int{"n": c.BanProbes, "min": c.BanMinutes, "h": c.BanHours}, r.Header.Get("X-Zoraxy-Csrf"), time.Now().UnixMilli(), a.pipe.bans.wrong()})
 }
 
-// handleUnban lifts one ban. It is the only call of the page that changes
-// anything. JSON content cannot come from another site's page (see handleSniff).
+// handleUnban lifts one ban.
 func (a *App) handleUnban(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		http.Error(w, "JSON only", http.StatusUnsupportedMediaType)
-		return
-	}
 	var q struct {
 		IP string `json:"ip"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&q) != nil {
-		http.Error(w, "not readable", http.StatusBadRequest)
+	if !readPost(w, r, &q) {
 		return
 	}
 	if !a.pipe.bans.Lift(q.IP) {

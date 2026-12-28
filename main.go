@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	version     = "2.0.0"
+	version     = "2.1.0"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	projectURL  = "https://github.com/nycoagung/zoraxy-analytics"
 	sniffPath   = "/d_sniff"
@@ -36,7 +36,8 @@ func verPart(i int) int {
 func logf(format string, a ...any) { fmt.Printf("[analytics] "+format+"\n", a...) }
 
 type App struct {
-	cfg           Config
+	cfg           Config // of the start; the ban has its own copy of its settings, see settings.go
+	dir           string // where config.json is
 	geo           *GeoDB
 	city          *CityDB
 	store         *Store
@@ -48,6 +49,8 @@ type App struct {
 
 	mu         sync.Mutex // guards tail and catchingUp
 	catchingUp bool
+
+	saving sync.Mutex // one at a time changes config.json
 }
 
 // pluginSpec is what the plugin tells Zoraxy about itself. index.json, which
@@ -79,7 +82,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cannot open data folder:", err)
 		os.Exit(1)
 	}
-	app := &App{cfg: cfg, geo: &GeoDB{}, store: store, started: time.Now(), zoraxyVersion: rt.RuntimeConst.ZoraxyVersion, port: rt.Port}
+	app := &App{cfg: cfg, dir: dir, geo: &GeoDB{}, store: store, started: time.Now(), zoraxyVersion: rt.RuntimeConst.ZoraxyVersion, port: rt.Port}
 	app.geo.Load(dir)         // about a second; done before the backfill so old lines get a country too
 	app.city = NewCityDB(dir) // opens a database already on disk, so backfilled lines get a city too
 	app.pipe = NewPipeline(cfg, app.geo, app.city, store)

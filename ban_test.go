@@ -617,9 +617,11 @@ func TestBansSurviveARestart(t *testing.T) {
 	}
 	// a config.json that cannot be used decides nothing
 	os.WriteFile(file, saved, 0o600)
-	p = open(func(c *Config) { c.Err = "broken" })
-	if _, err := os.Stat(file); err != nil || ask(t, p, now, "203.0.113.5", "www.example.com/") {
-		t.Errorf("broken config.json: %v", err)
+	for name, change := range map[string]func(*Config){"broken config.json": func(c *Config) { c.Err = "broken" }, "wrong number": func(c *Config) { c.BanErr = "wrong" }} {
+		p = open(change)
+		if _, err := os.Stat(file); err != nil || ask(t, p, now, "203.0.113.5", "www.example.com/") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 	for _, bad := range []string{"", "{", "null", "[]", `{"v":1,"bans":[{"ip":"x","until":9e15}]}`, `{"v":1,"bans":[{"ip":"203.0.113.7","from":1,"until":99999999999999}]}`,
 		`{"v":1,"bans":[{"ip":"10.0.0.7","from":1,"until":99999999999999},{}]}`, `{"v":9,"bans":[{"ip":"203.0.113.7"}]}`} {
@@ -697,6 +699,11 @@ func TestBansWithMaskedAddresses(t *testing.T) {
 	if _, err := os.Stat(left); !os.IsNotExist(err) {
 		t.Error("full addresses are still stored")
 	}
+	os.WriteFile(left, []byte("203.0.113.5"), 0o600)
+	banPipe(t, func(c *Config) { c.MaskIPs, c.DataDir, c.BanErr = true, dir, "wrong" })
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Error("full addresses are still stored while a setting of the ban is wrong")
+	}
 	banIt(t, p, now, "203.0.113.5")
 	if ask(t, p, now, "203.0.113.6", "www.example.com/") {
 		t.Error("the neighbour is banned too")
@@ -743,7 +750,9 @@ func TestBanCannotAlwaysBe(t *testing.T) {
 		{"a Zoraxy that cannot refuse", "3.3.5", offZoraxy, nil},
 		{"an older one", "3.2.9", offZoraxy, nil},
 		{"switched off", "3.3.6", offConfig, func(c *Config) { c.AutoBan = false }},
+		{"both: Zoraxy is what the page cannot change", "3.3.5", offZoraxy, func(c *Config) { c.AutoBan = false }},
 		{"nothing is recorded", "3.3.6", offError, func(c *Config) { c.Err = "broken" }},
+		{"a wrong number", "3.3.6", offWrong, func(c *Config) { c.BanErr = "wrong" }},
 	} {
 		p := banPipe(t)
 		if c.change != nil {
@@ -776,17 +785,38 @@ func TestBanSettings(t *testing.T) {
 	if c := load(`{"auto_ban": false, "ban_probes": 5, "ban_minutes": 60, "ban_hours": 1}`); c.Err != "" || c.AutoBan || c.banRule() != (banRule{limit: 5, window: hourMs, ban: hourMs}) {
 		t.Errorf("%+v", c)
 	}
-	for _, s := range []string{`"ban_probes": 0`, `"ban_probes": 21`, `"ban_minutes": -1`, `"ban_minutes": 61`, `"ban_hours": 0`, `"ban_hours": 25`} {
-		c := load("{" + s + "}")
-		if !strings.Contains(c.Err, strings.Split(s, `"`)[1]) {
-			t.Errorf("%s: %q", s, c.Err)
+	if c := load(`{"ban_probes": 20, "ban_minutes": 60, "ban_hours": 168}`); c.BanErr != "" || c.banRule() != (banRule{limit: 20, window: hourMs, ban: 7 * dayMs}) {
+		t.Errorf("the most: %+v", c)
+	}
+	// One that is wrong stops the ban alone. The rest of the file counts, and
+	// the page starts from the usual number.
+	for _, s := range []string{`"ban_probes": 0`, `"ban_probes": 21`, `"ban_minutes": -1`, `"ban_minutes": 61`, `"ban_hours": 0`, `"ban_hours": 169`, `"ban_hours": "48"`, `"ban_probes": 2.5`} {
+		c := load(`{"mask_ips": true, ` + s + `, "own_ips": ["192.0.2.1"]}`)
+		if c.Err != "" || !strings.Contains(c.BanErr, strings.Split(s, `"`)[1]) || c.Warn != "" || !c.MaskIPs || len(c.OwnIPs) != 1 {
+			t.Errorf("%s: %+v", s, c)
 		}
-		if c.banRule() != (banRule{limit: 3, window: 10 * 60000, ban: 24 * hourMs}) { // the preview goes on
+		if c.banRule() != (banRule{limit: 3, window: 10 * 60000, ban: 24 * hourMs}) {
 			t.Errorf("%s: %+v", s, c.banRule())
 		}
 	}
-	if c := load(`{"ban_skip_hosts": ["https://free.example.com"]}`); !strings.Contains(c.Err, "ban_skip_hosts") {
-		t.Errorf("a site that is no host name: %q", c.Err)
+	if c := load(`{"ban_probes": 5, "ban_hours": 200}`); c.BanProbes != 5 || c.BanHours != 24 {
+		t.Errorf("a number that is right was lost: %+v", c)
+	}
+	for _, s := range []string{`{"ban_skip_hosts": ["https://free.example.com"]}`, `{"ban_skip_hosts": "free.example.com"}`, `{"auto_ban": "no"}`} {
+		if c := load(s); c.Err != "" || !strings.Contains(c.BanErr, strings.Split(s, `"`)[1]) {
+			t.Errorf("%s: %q %q", s, c.Err, c.BanErr)
+		}
+	}
+	if c := load(`{"ban_hour": 48, "ban_hours": 200}`); !strings.Contains(c.Warn, "ban_hour") || c.BanErr == "" {
+		t.Errorf("both: %+v", c)
+	}
+	for i := 0; i < 20; i++ { // of several, always the same one
+		if c := load(`{"zeta": 1, "eta": 2, "mask_ips": true, "beta": 3, "theta": 4}`); !strings.Contains(c.Warn, `"beta"`) {
+			t.Fatalf("%q", c.Warn)
+		}
+	}
+	if c := load(`{"mask_ips": 1, "ban_hours": 200}`); !strings.Contains(c.Err, "mask_ips") { // of the two, this one matters
+		t.Errorf("%+v", c)
 	}
 	p := banPipe(t, func(c *Config) { c.BanProbes, c.BanHours = 1, 2 })
 	if now := time.Now(); !ask(t, p, now, "203.0.113.5", "www.example.com/.env") || ask(t, p, now.Add(3*time.Hour), "203.0.113.5", "www.example.com/") {

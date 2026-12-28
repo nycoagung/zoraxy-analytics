@@ -41,6 +41,8 @@ a { color: var(--accent); }
 .btn { border: 1px solid var(--line); background: var(--surface); color: var(--text); border-radius: 6px;
   padding: 6px 12px; font: inherit; cursor: pointer; text-decoration: none; display: inline-block; }
 .btn:hover:not(:disabled) { background: var(--hover); }
+/* Only the text fades: a button on the map stays opaque. */
+.btn:disabled { color: var(--muted); color: color-mix(in srgb, var(--text) 30%, var(--surface)); cursor: default; }
 input[type=search] { border: 1px solid var(--line); background: var(--surface); color: var(--text);
   border-radius: 6px; padding: 6px 10px; font: inherit; width: 260px; max-width: 100%; }
 .dates { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 10px; }
@@ -179,8 +181,6 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12
 #map path, #map circle { vector-effect: non-scaling-stroke; } /* outlines stay thin at any zoom */
 .mapzoom { position: absolute; left: 8px; top: 8px; display: flex; flex-direction: column; gap: 4px; z-index: 2; }
 .mapzoom .btn { width: 28px; height: 28px; padding: 0; font-size: 16px; line-height: 1; }
-/* Only the sign fades: the button stays opaque, so the map does not show through it. */
-.mapzoom .btn:disabled { color: var(--muted); color: color-mix(in srgb, var(--text) 30%, var(--surface)); cursor: default; }
 .maphint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--surface);
   border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font-size: 13px; pointer-events: none;
   box-shadow: 0 2px 8px rgba(0,0,0,.18); z-index: 2; }
@@ -201,7 +201,10 @@ td.wrap { white-space: normal; max-width: none; min-width: 180px; }
 #pUnban input { width: 260px; max-width: 100%; }
 #pBanScroll { max-height: 380px; overflow: auto; }
 #pBanList td.wrap { overflow-wrap: anywhere; } /* a long path must not push the button out of sight */
-#pBansSaid:not(:empty) { margin: 6px 0 10px; }
-#pBansSaid:empty { margin: 0; }
+#pBansSaid:not(:empty), #banSaid:not(:empty) { margin: 6px 0 10px; }
+#pBansSaid:empty, #banSaid:empty { margin: 0; }
 .mark { color: var(--crit); font-size: 12px; white-space: normal; }
+#pBanPart { position: relative; }
+#pBanWait { position: absolute; inset: 0 0 auto; margin: 0; }
+#pBanFigures.away { visibility: hidden; } /* they keep their place, so that nothing moves under the mouse */
 #pOrdinaryPart { margin-top: 14px; }

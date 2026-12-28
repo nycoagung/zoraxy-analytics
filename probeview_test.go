@@ -560,10 +560,16 @@ func TestProbesAPI(t *testing.T) {
 	if out := ask(period + "&ban_n=2&ban_min=5&ban_h=1"); out.Rule.N != 2 || out.Rule.Min != 5 || out.Rule.H != 1 || out.Ban.Stopped != 2 || out.Ban.Lost != 1 {
 		t.Errorf("another ban: %+v %+v", out.Rule, out.Ban)
 	}
-	for _, bad := range []string{"&ban_n=0&ban_min=0&ban_h=0", "&ban_n=21&ban_min=61&ban_h=25", "&ban_n=x&ban_min=-1&ban_h=1e9"} {
+	for _, bad := range []string{"&ban_n=0&ban_min=0&ban_h=0", "&ban_n=21&ban_min=61&ban_h=169", "&ban_n=x&ban_min=-1&ban_h=1e9"} {
 		if out := ask(period + bad); out.Rule.N != 3 || out.Rule.Min != 10 || out.Rule.H != 24 {
 			t.Errorf("%s: %+v", bad, out.Rule)
 		}
+	}
+	// ordinary requests are kept for a day after a probe, so it reckons no further
+	at(t, st, "2 10:00 203.0.113.5 GET www.example.com/.env.old 404")
+	long := fmt.Sprintf("from=%d&to=%d", savedTestDay(), savedTestDay()+3*dayMs)
+	if day, week := ask(long), ask(long+"&ban_h=168"); week.Rule.H != 168 || week.Ban.Stopped != 1 || week.Ban.Of != 4 || !reflect.DeepEqual(week.Ban, day.Ban) {
+		t.Errorf("a ban of a week: %+v %+v", week.Rule, week.Ban)
 	}
 	if out := ask(period + "&f.ip=203.0.113.9"); out.Probes != 0 {
 		t.Errorf("the filter is not used: %+v", out)
@@ -612,14 +618,15 @@ func TestPageKnowsTheProbes(t *testing.T) {
 		t.Errorf("the page names %v, the server has %v", named, probeKinds)
 	}
 	for file, want := range map[string]string{
-		"probes.js": fmt.Sprintf("const BAN_MAX = [%d, %d, %d];", banN.max, banMin.max, banH.max),
-		"core.js":   "const BANNED = '" + bannedClass + "';",
+		"probes.js":  fmt.Sprintf("const BAN_MAX = [%d, %d, %d];", banN.max, banMin.max, banH.max),
+		"index.html": fmt.Sprintf("reckons with %d hours at most", probeMemory/hourMs),
+		"core.js":    "const BANNED = '" + bannedClass + "';",
 	} {
 		if !strings.Contains(read(file), want) {
 			t.Errorf("%s does not say %s", file, want)
 		}
 	}
-	for _, why := range []string{offConfig, offError, offZoraxy} {
+	for _, why := range []string{offConfig, offError, offWrong, offZoraxy} {
 		if !regexp.MustCompile(`(?s)const BAN_OFF = \{[^}]*\b` + why + `: '`).MatchString(js) {
 			t.Errorf("the page has no words for a ban that is off because of %q", why)
 		}

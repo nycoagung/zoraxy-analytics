@@ -26,28 +26,95 @@ type Config struct {
 	IgnoreIPs         []string `json:"ignore_ips"`         // addresses / CIDRs never recorded
 	OwnIPs            []string `json:"own_ips"`            // addresses / CIDRs of the owner: never counted as suspicious
 	CityUpdate        bool     `json:"city_update"`        // download the city database and check weekly for a newer one; default true
-	AutoBan           bool     `json:"auto_ban"`           // refuse addresses that send probes; default true
-	BanProbes         int      `json:"ban_probes"`         // this many different ones; default 3
-	BanMinutes        int      `json:"ban_minutes"`        // within so many minutes; default 10
-	BanHours          int      `json:"ban_hours"`          // for so many hours; default 24
-	BanSkipHosts      []string `json:"ban_skip_hosts"`     // sites where nobody is refused
+
+	BanSettings `json:"-"` // read apart: a mistake there stops the ban and nothing else
 
 	// Err is set when config.json is there but cannot be used. Nothing is
 	// recorded then: the file may hold privacy settings (mask_ips,
 	// store_query, the ignore lists) that the defaults would silently undo.
 	Err string `json:"-"`
+	// BanErr is set when a setting of the ban cannot be used. Nobody is refused
+	// then: a guess might lock out more people than the owner wants.
+	BanErr string `json:"-"`
 	// Warn names a setting the plugin does not know, which is ignored.
 	Warn string `json:"-"`
 }
 
+// BanSettings are the settings of the ban. The page can change them while the
+// plugin runs (see settings.go), all but the sites.
+type BanSettings struct {
+	AutoBan      bool     `json:"auto_ban"`       // refuse addresses that send probes; default true
+	BanProbes    int      `json:"ban_probes"`     // this many different ones; default 3
+	BanMinutes   int      `json:"ban_minutes"`    // within so many minutes; default 10
+	BanHours     int      `json:"ban_hours"`      // for so many hours; default 24
+	BanSkipHosts []string `json:"ban_skip_hosts"` // sites where nobody is refused
+}
+
+// banLimit is what a number of the ban usually is, and the most it can be.
+type banLimit struct{ usual, max int }
+
+var (
+	banN, banMin, banH = banLimit{3, 20}, banLimit{10, 60}, banLimit{24, 7 * 24}
+	usualBan           = BanSettings{AutoBan: true, BanProbes: banN.usual, BanMinutes: banMin.usual, BanHours: banH.usual}
+)
+
+func (l banLimit) bad(setting string, n int) string {
+	if n >= 1 && n <= l.max {
+		return ""
+	}
+	return fmt.Sprintf("%s: %d is not between 1 and %d", setting, n, l.max)
+}
+
+// read takes the settings of the ban from config.json, and says what is wrong
+// with them. A number that cannot be used stays what it usually is.
+func (s *BanSettings) read(b []byte) string {
+	wrong := ""
+	if err := json.Unmarshal(b, s); err != nil {
+		wrong = err.Error()
+		if e, ok := err.(*json.UnmarshalTypeError); ok {
+			wrong = fmt.Sprintf("%s: wrong kind of value (%s)", e.Field, e.Value)
+		}
+	}
+	for _, n := range []struct {
+		setting string
+		at      *int
+		banLimit
+	}{{"ban_probes", &s.BanProbes, banN}, {"ban_minutes", &s.BanMinutes, banMin}, {"ban_hours", &s.BanHours, banH}} {
+		if bad := n.bad(n.setting, *n.at); bad != "" {
+			wrong, *n.at = cmp.Or(wrong, bad), n.usual
+		}
+	}
+	return cmp.Or(wrong, badHost("ban_skip_hosts", s.BanSkipHosts))
+}
+
+func (s BanSettings) banRule() banRule {
+	return banRule{limit: s.BanProbes, window: int64(s.BanMinutes) * 60000, ban: int64(s.BanHours) * hourMs}
+}
+
 func loadConfig(dir string) Config {
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	c := parseConfig(dir, b, err)
+	if c.Err != "" {
+		logf("config.json cannot be used (%s): nothing is recorded until it is fixed", c.Err)
+	} else {
+		if c.BanErr != "" {
+			logf("config.json: %s: nobody is banned until it is fixed", c.BanErr)
+		}
+		if c.Warn != "" {
+			logf("config.json: %s, ignored", c.Warn)
+		}
+	}
+	return c
+}
+
+// parseConfig makes the settings out of config.json, given with the error that
+// came when it was read.
+func parseConfig(dir string, b []byte, err error) Config {
 	c := Config{
 		LogDir: filepath.Join(dir, "..", "..", "log"), LogPrefix: "zr",
 		DataDir: filepath.Join(dir, "data"), RetentionDays: 90,
-		StoreQuery: true, Backfill: true, CityUpdate: true,
-		AutoBan: true, BanProbes: banN.usual, BanMinutes: banMin.usual, BanHours: banH.usual,
+		StoreQuery: true, Backfill: true, CityUpdate: true, BanSettings: usualBan,
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	switch {
 	case err == nil:
 		if err := json.Unmarshal(b, &c); err != nil {
@@ -61,25 +128,13 @@ func loadConfig(dir string) Config {
 				c.Err = badAddress("own_ips", c.OwnIPs)
 			}
 			if c.Err == "" {
-				c.Err = cmp.Or(badHost("ignore_hosts", c.IgnoreHosts), badHost("ban_skip_hosts", c.BanSkipHosts))
+				c.Err = badHost("ignore_hosts", c.IgnoreHosts)
 			}
-			if c.Err == "" {
-				c.Err = cmp.Or(banN.bad("ban_probes", c.BanProbes), banMin.bad("ban_minutes", c.BanMinutes), banH.bad("ban_hours", c.BanHours))
-			}
-			strict := json.NewDecoder(bytes.NewReader(b))
-			strict.DisallowUnknownFields()
-			if err := strict.Decode(&Config{}); err != nil {
-				c.Warn = strings.TrimPrefix(err.Error(), "json: ")
-			}
+			c.BanErr = c.BanSettings.read(b)
+			c.Warn = unknownSetting(b)
 		}
 	case !os.IsNotExist(err):
 		c.Err = err.Error()
-	}
-	if c.Err != "" {
-		c.BanProbes, c.BanMinutes, c.BanHours = banN.usual, banMin.usual, banH.usual // for the preview
-		logf("config.json cannot be used (%s): nothing is recorded until it is fixed", c.Err)
-	} else if c.Warn != "" {
-		logf("config.json: %s, ignored", c.Warn)
 	}
 	if c.RetentionDays < 1 {
 		c.RetentionDays = 90
@@ -96,8 +151,23 @@ func loadConfig(dir string) Config {
 	return c
 }
 
-func (c *Config) banRule() banRule {
-	return banRule{limit: c.BanProbes, window: int64(c.BanMinutes) * 60000, ban: int64(c.BanHours) * hourMs}
+// unknownSetting names a setting that the plugin does not know, or returns "".
+func unknownSetting(b []byte) string {
+	var file map[string]any
+	json.Unmarshal(b, &file)
+	for name := range file {
+		file[name] = nil // the values are looked at elsewhere
+	}
+	names, _ := json.Marshal(file)
+	strict := json.NewDecoder(bytes.NewReader(names))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(&struct {
+		Config
+		BanSettings
+	}{}); err != nil {
+		return strings.TrimPrefix(err.Error(), "json: ")
+	}
+	return ""
 }
 
 // hostSet holds the names of a host list as splitHostPort writes a request's

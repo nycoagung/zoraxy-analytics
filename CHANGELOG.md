@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.0
+
+- **The ban can be set on the page**, under Suspicious, and without a restart.
+  "Use these numbers" saves the numbers you try out under "What a ban would have
+  done", and a button switches the ban on and off. Both are written into
+  `config.json`; the rest of the file stays as you wrote it.
+- `ban_hours` can be up to 168 (a week); it was 24. The preview still reckons
+  with a day at most.
+- A mistake in a setting of the ban, such as a number outside its limits, now
+  switches off the ban alone. Before, nothing was recorded until it was fixed.
+  The page says which setting it is.
+- The page says so when you are no longer signed in to Zoraxy, instead of
+  reporting that a ban was lifted.
+- Do you go back to 2.0.0? Then set `ban_hours` to 24 or less first, or it
+  records nothing. It lifts bans that have more than a day to go.
+
 ## 2.0.0
 
 - **This version refuses requests, and does so without being asked.** Until now

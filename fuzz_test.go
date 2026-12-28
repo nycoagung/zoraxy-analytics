@@ -77,7 +77,7 @@ func FuzzDecodeSniff(f *testing.F) {
 	f.Add([]byte(`{`))
 	f.Add(sniffJSON("172.68.1.10:5", "172.68.1.10", "a.example", "/%252e%252e/.env?q=${jndi:x}", map[string]string{"Cf-Connecting-Ip": "::ffff:203.0.113.9", "Cf-Ray": "8a1b-SYD", "Sec-Fetch-Dest": "document"}))
 	p, st := newFuzzPipe(f)
-	p.bans = NewBans(Config{AutoBan: true, BanProbes: 1, BanMinutes: 1, BanHours: 1, DataDir: f.TempDir()}, p.geo, p.trusted)
+	p.bans = NewBans(Config{BanSettings: BanSettings{AutoBan: true, BanProbes: 1, BanMinutes: 1, BanHours: 1}, DataDir: f.TempDir()}, p.geo, p.trusted)
 	p.bans.Open("3.3.6")
 	f.Fuzz(func(t *testing.T, body []byte) {
 		s, err := decodeSniff(body)

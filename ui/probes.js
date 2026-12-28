@@ -8,11 +8,13 @@ const KINDS = {
 };
 // A ban: probes, within minutes, for hours. The server takes no more than BAN_MAX.
 let banRule = null; // the one of config.json, once the server has told it
-const BAN_MAX = [20, 60, 24];
+const BAN_MAX = [20, 60, 168];
+const PREVIEW_HOURS = 24; // the preview reckons no further
 const BAN_FIELDS = ['banN', 'banMin', 'banH'];
 const BAN_OFF = {
-  config: '"auto_ban" is false in config.json, so nobody is refused.',
+  config: 'Nobody is refused.',
   error: 'config.json cannot be read, so nobody is refused until it is fixed.',
+  wrong: 'Nobody is refused, because a setting in config.json cannot be used: ',
   zoraxy: 'Zoraxy lets a plugin refuse requests since version 3.3.6. This one is older, so nobody is refused.',
 };
 const WAIT_MS = 400; // figures of the view before stay this long
@@ -78,11 +80,27 @@ const cutNote = (shown, all) => (shown < all ? nf.format(shown) + ' of ' + nf.fo
 
 // ---------- who is banned now, whatever the period on show ----------
 let csrf = ''; // Zoraxy lets a POST through only with this
+let bans = null; // the last answer
+let offAsked = false; // "Switch the ban off" was pressed once
+const numberWrong = (why) => /^ban_(probes|minutes|hours):/.test(why); // the page can put that right, and no other setting
+// post sends what somebody changed on the page. It returns '' when that is done, or else what went wrong.
+async function post(path, body) {
+  try {
+    const r = await fetch('api/' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body) });
+    if (r.redirected) return 'you are no longer signed in to Zoraxy. Reload the page.';
+    if (r.ok) return '';
+    // the plugin's own words; those of Zoraxy, about its token, would help nobody
+    if ([400, 404, 409, 500].includes(r.status)) return cutKey((await r.text()).trim()) + '.';
+    return 'HTTP ' + r.status + '. Reload the page and try again.';
+  } catch (e) { return 'the plugin cannot be reached.'; }
+}
 async function loadBans() {
   if (state.view !== 'suspicious') return;
   try {
     const d = await getJSON('api/bans');
     csrf = d.csrf;
+    if (bans && bans.on !== d.on) setText($('pBansSaid'), ''); // it told of the state before
+    bans = d;
     banRule = [d.rule.n, d.rule.min, d.rule.h];
     renderProbeControls();
     draw('bans', renderBans, d);
@@ -95,8 +113,9 @@ function renderBans(d) {
   setText($('pBansRule'), d.on
     ? 'An address that sends ' + (n === 1 ? 'one probe' : n + ' different probes within ' + count(min, 'minute')) + ' is refused for ' + count(h, 'hour') +
       ', on every site that has this plugin on its tag. Errors never count, and the addresses in "own_ips" are never banned. ' +
-      'To switch the ban off, set "auto_ban" to false in config.json in the plugin folder and restart the plugin.'
-    : BAN_OFF[d.off]);
+      'Other numbers can be tried and set below, under "What a ban would have done".'
+    : BAN_OFF[d.off] + (d.wrong ? d.wrong + '.' : ''));
+  renderSwitch();
   fillTable('pBanList', d.bans.length ? ['Country', 'Address', 'Since', 'Until', 'What led to it', '#Refused', 'Last page it asked for', ''] : [], d.bans, (r) => {
     const who = goCell(r.ip, { ip: r.ip });
     if (r.person) who.append(el('div', { class: 'mark', text: 'Keeps coming back: a person or a monitor?' }));
@@ -109,17 +128,60 @@ function renderBans(d) {
   $('pUnban').hidden = d.bans.length === d.n;
 }
 async function unban(ip, button) {
-  let said = 'The ban of ' + ip + ' could not be lifted: ';
   button.disabled = true;
-  try {
-    const r = await fetch('api/unban', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify({ ip }) });
-    if (r.ok) said = ip + ' is let in again. The same probes would bring the same ban: if the address is yours, add it to "own_ips" in config.json.';
-    else said += r.status === 404 ? 'it is not banned.' : 'HTTP ' + r.status + '. Reload the page and try again.';
-  } catch (e) { said += 'the plugin cannot be reached.'; }
+  const wrong = await post('unban', { ip });
   button.disabled = false;
-  setText($('pBansSaid'), said);
+  setText($('pBansSaid'), wrong ? 'The ban of ' + ip + ' could not be lifted: ' + wrong
+    : ip + ' is let in again. The same probes would bring the same ban: if the address is yours, add it to "own_ips" in config.json.');
   await loadBans();
   if (document.activeElement === document.body) $('pBansTitle').focus(); // the button is gone
+}
+// The switch lifts every ban when it goes off, so with bans it wants a second press.
+function renderSwitch() {
+  $('pSwitch').hidden = !bans.on && bans.off !== 'config';
+  setText($('banSwitch'), !bans.on ? 'Switch the ban on' : offAsked ? 'Press again to let ' + count(bans.n, 'banned address', 'banned addresses') + ' in' : 'Switch the ban off');
+}
+async function switchBan(ev) {
+  if (ev.detail > 1) return; // the second half of a double click
+  const on = !bans.on; // what the button said
+  if (!on && !offAsked) {
+    await loadBans(); // somebody may have been banned since the last look
+    if (bans.n) {
+      offAsked = true;
+      const said = 'Switching the ban off lets everybody in again. Press the button once more to do it.';
+      setTimeout(() => { offAsked = false; renderSwitch(); if ($('pBansSaid').textContent === said) setText($('pBansSaid'), ''); }, 6000);
+      renderSwitch();
+      setText($('pBansSaid'), said);
+      return;
+    }
+  }
+  offAsked = false;
+  $('banSwitch').disabled = true;
+  const wrong = await post('settings', { auto_ban: on });
+  await Promise.all([loadBans(), loadStatus()]);
+  $('banSwitch').disabled = false;
+  setText($('pBansSaid'), wrong ? 'The ban could not be switched ' + (on ? 'on: ' : 'off: ') + wrong
+    : bans.on ? 'The ban is on, also after a restart.' : 'The ban is off, also after a restart. Everybody is let in again.');
+  if (document.activeElement === document.body) $('banSwitch').focus();
+}
+// The numbers in the fields, and whether they can be made those of the ban.
+const banTyped = () => BAN_FIELDS.map((id) => Number($(id).value));
+function renderSave() {
+  const now = banTyped();
+  $('banSave').disabled = !bans || bans.off === 'error' || bans.off === 'wrong' && !numberWrong(bans.wrong) || !BAN_FIELDS.every((id) => $(id).checkValidity()) ||
+    bans.off !== 'wrong' && now.every((n, i) => n === banRule[i]);
+  $('pBanDay').hidden = !(now[2] > PREVIEW_HOURS);
+}
+async function saveBan() {
+  if (!BAN_FIELDS.every((id) => $(id).reportValidity())) return;
+  const [n, min, h] = banTyped();
+  $('banSave').disabled = true;
+  const wrong = await post('settings', { ban_probes: n, ban_minutes: min, ban_hours: h });
+  await Promise.all([loadBans(), loadStatus()]); // that one says what is wrong in config.json
+  setText($('banSaid'), wrong ? 'Not saved: ' + wrong
+    : bans.on ? 'Saved in config.json, and in force now. Bans that are running keep their end.' : 'Saved in config.json. The ban is off.');
+  if (!wrong) tryBan(null);
+  if (document.activeElement === document.body) $('banH').focus();
 }
 
 // ---------- the view ----------
@@ -170,6 +232,7 @@ function renderProbes(d) {
   const more = d.capped ? '+' : '';
   $('pWait').hidden = true;
   $('pAnswers').hidden = $('pBody').hidden = false;
+  banFigures(true);
   renderAnswers(d.answers, d.probes);
   fillTiles('pTiles', [
     ['Suspicious addresses', nf.format(d.addresses) + more, periodName()],
@@ -194,11 +257,25 @@ function renderProbes(d) {
     cell(r.entry), num(r.n), r.n ? time(r.last) : cell('–'), cell(kindsText(r.kinds) || '–', 'wrap'), num(r.look)]);
   setText($('pList'), count(d.patterns, 'pattern') + ', list of ' + FMT.dayYear.format(parseYmd(d.patterns_date)) + '. It is part of the plugin and is renewed only with a new version. An error alone, however often, is never counted as a probe.');
 }
+function banFigures(shown) {
+  $('pBanFigures').classList.toggle('away', !shown);
+  $('pBanWait').hidden = shown;
+}
+let banGen = -1; // the view (state.gen) that differs from the one on show by its ban alone
+// tryBan previews another ban, null for the one in force. All else on the page stays: the fields too, and the button
+// that somebody may be about to press.
+function tryBan(ban) {
+  const rest = shownGen === state.gen || banGen === state.gen;
+  state.ban = ban;
+  changed();
+  if (rest) banGen = state.gen;
+}
 // waitForProbes takes the figures of the view before off the page when those of this one take a while: a long
 // period is read day by day the first time, and "nothing stands out" must not stand under another period.
 function waitForProbes(gen) {
   setTimeout(() => {
     if (state.view !== 'suspicious' || gen !== state.gen || shownGen === gen) return;
+    if (gen === banGen) { banFigures(false); return; }
     $('pAnswers').hidden = $('pBody').hidden = true;
     $('pWait').hidden = false;
   }, WAIT_MS);
@@ -208,16 +285,22 @@ function renderProbeControls() {
   const ban = state.ban || banRule;
   if (!ban) return;
   BAN_FIELDS.forEach((id, i) => { if (document.activeElement !== $(id)) $(id).value = ban[i]; });
+  renderSave();
 }
 function initProbes() {
   BAN_FIELDS.forEach((id, i) => {
     $(id).max = BAN_MAX[i];
+    $(id).addEventListener('input', () => { setText($('banSaid'), ''); renderSave(); });
     $(id).addEventListener('change', () => {
       if (!BAN_FIELDS.every((f) => $(f).reportValidity())) return;
-      state.ban = banOf(BAN_FIELDS.map((f) => Number($(f).value)));
-      changed();
+      tryBan(banOf(banTyped()));
     });
   });
+  $('banSave').addEventListener('click', saveBan);
+  // Leaving the field would start the preview while the button is down, and what the answer adds above could move it away.
+  $('banSave').addEventListener('mousedown', (ev) => ev.preventDefault());
+  $('banSwitch').addEventListener('click', switchBan);
+  $('banSwitch').addEventListener('keydown', (ev) => { if (ev.repeat) ev.preventDefault(); }); // Enter held down is one press
   // not a form: Zoraxy's frame lets none be sent
   $('pUnbanGo').addEventListener('click', () => { if ($('pUnbanIP').reportValidity()) unban($('pUnbanIP').value.trim(), $('pUnbanGo')); });
   $('pUnbanIP').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('pUnbanGo').click(); });
