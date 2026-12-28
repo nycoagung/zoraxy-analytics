@@ -251,7 +251,7 @@ func TestUserAgentClaims(t *testing.T) {
 // changed: set probeDate to that day, write it in the changelog, and then
 // put the new sum here.
 func TestPatternListHasItsDate(t *testing.T) {
-	const date, sum = "2026-12-28", "a29b01015a695452"
+	const date, sum = "2026-12-28", "7a7d0d12a6436825"
 	if probeDate != date || probeTableSum() != sum {
 		t.Errorf("the list of %s has the sum %s, this test knows %s of %s", probeDate, probeTableSum(), sum, date)
 	}
@@ -377,5 +377,21 @@ func TestSmallChangesDoNotHideAProbe(t *testing.T) {
 	p, q := splitURI("/wp-json/wp/v2/users?per_page=9&context=edit")
 	if r, _ := findProbe(p, q, ""); r != nil {
 		t.Errorf("the editor's own list of users: %s", r.id)
+	}
+}
+
+// Scripts that intruders leave on a server to come back. Others look for them
+// under the names they are known by, a hundred and more in a row.
+func TestNamesOfHackingScripts(t *testing.T) {
+	for _, line := range []string{"GET /alfanew.php7 404", "GET /wp-content/uploads/Alfa-Rex.php 404", "POST /wp-conflg.php 404", "GET /wp-admin/moddofuns.php 302", "GET /blog/lock360.php 200", "GET /xmrlpc.php 404"} {
+		if p, in := probeOf(req(line)); p == nil || p.id != "webshell" || p.kind != kindDoor || !in {
+			t.Errorf("%s: %v", line, p)
+		}
+	}
+	for _, line := range []string{"GET /about.php 404", "GET /file.php 404", "GET /admin.php 404", "GET /alfa.php 200", "GET /gecko.php 200", "GET /wp-load.php 200", "GET /gecko.html 200", "GET /blog/gecko-new 200", "GET /alfa.php.html 200",
+		"GET /remote.php/dav/files/anna/alfa.php 200", "GET /anna/site/src/branch/main/wso.php 200"} {
+		if p, _ := probeOf(req(line)); p != nil {
+			t.Errorf("%s: taken for %q", line, p.name)
+		}
 	}
 }

@@ -20,8 +20,11 @@ const (
 	// that says yes to this many has said nothing.
 	groupsOfAll = 3
 	// A banned address stands out when it lost this many ordinary answers for
-	// each of its probes: likely a person or a monitor.
-	ordinaryShare = 10
+	// each of its probes, and in this many different quarters of an hour:
+	// likely a person or a monitor. A scanner that reads the whole site as
+	// well does so in one go.
+	ordinaryShare    = 10
+	ordinaryQuarters = 3
 
 	probeRows    = 200 // addresses listed
 	answerRows   = 100 // answers listed, of each sort
@@ -130,13 +133,56 @@ type probeResult struct {
 // path with that page. This is as near as the log gets, for it does not say
 // how long an answer was.
 type hostAnswers struct {
+	// Many servers say "not found" to a .php path that is not there, and send
+	// their start page for any other. So the two are counted apart.
+	php, other answerCount
+}
+
+type answerCount struct {
 	yes   map[string]bool // groups answered with 2xx
 	nYes  int
 	nNone int // "not found"
 }
 
-func (h *hostAnswers) everything() bool {
-	return h != nil && len(h.yes) >= groupsOfAll && h.nYes > h.nNone
+func (h *hostAnswers) add(group string, status uint16, php bool) {
+	c := &h.other
+	if php {
+		c = &h.php
+	}
+	if gone(status) {
+		c.nNone++
+		return
+	}
+	if c.nYes++; c.yes == nil {
+		c.yes = map[string]bool{}
+	}
+	c.yes[group] = true
+}
+
+// everything reports whether the site sends its normal page for every path,
+// or, with php, for every .php path.
+func (h *hostAnswers) everything(php bool) bool {
+	if h == nil {
+		return false
+	}
+	groups, yes, none := len(h.other.yes), h.other.nYes, h.other.nNone
+	if h.php.nNone == 0 || h.php.nYes > h.php.nNone { // .php paths are answered like the others
+		yes, none = yes+h.php.nYes, none+h.php.nNone
+		for g := range h.php.yes {
+			if !h.other.yes[g] {
+				groups++
+			}
+		}
+	} else if php {
+		return false
+	}
+	return groups >= groupsOfAll && yes > none
+}
+
+// saysNo reports whether the site said "not found" to a path that this one
+// can be compared with.
+func (h *hostAnswers) saysNo(php bool) bool {
+	return h != nil && (h.other.nNone > 0 || php && h.php.nNone > 0)
 }
 
 func answered(status uint16) bool { return status >= 200 && status < 300 }
@@ -163,15 +209,10 @@ func (d *probeDay) judge(from, to int64, m map[string]*hostAnswers) {
 		}
 		h := m[d.hosts[it.Host]]
 		if h == nil {
-			h = &hostAnswers{yes: map[string]bool{}}
+			h = &hostAnswers{}
 			m[d.hosts[it.Host]] = h
 		}
-		if gone(it.Status) {
-			h.nNone++
-		} else {
-			h.nYes++
-			h.yes[r.group] = true
-		}
+		h.add(r.group, it.Status, it.Flags&probePHP != 0)
 	}
 }
 
@@ -187,6 +228,8 @@ type visitor struct {
 	until    int64           // banned until
 	wasIn    bool            // a ban was on during the period
 	lost     int
+	quarters int   // of an hour, in which a ban cost it an ordinary answer, also before the period
+	quarter  int64 // the last of them
 	fromKind [8]int
 }
 
@@ -385,6 +428,11 @@ func (v *probeView) ban(it probeItem, t int64, u *visitor, shown bool) bool {
 		u.all++
 	}
 	if t < u.until {
+		lost := it.Rule == 0 && it.Status < 400 && it.Flags&probeBlocked == 0
+		if q := t / (hourMs / 4); lost && q != u.quarter {
+			u.quarter = q
+			u.quarters++
+		}
 		if !shown {
 			return true
 		}
@@ -396,12 +444,11 @@ func (v *probeView) ban(it probeItem, t int64, u *visitor, shown bool) bool {
 		case it.Flags&probeBlocked != 0:
 			v.res.Ban.Blocked++
 			return false
-		case it.Rule > 0:
-		case it.Status >= 400:
-			v.res.Ban.Refused++
-		default:
+		case lost:
 			v.res.Ban.Lost++
 			u.lost++
+		case it.Rule == 0:
+			v.res.Ban.Refused++
 		}
 		return true
 	}
@@ -435,7 +482,7 @@ func (u *visitor) tried(site string) {
 }
 
 func (v *probeView) addAnswer(d *probeDay, it probeItem, t int64, u *visitor, r *probeRule) {
-	host, path := d.hosts[it.Host], d.paths[it.Path]
+	host, path, php := d.hosts[it.Host], d.paths[it.Path], it.Flags&probePHP != 0
 	key := [2]string{host, path}
 	if it.Status > 0 {
 		v.latest[key] = it.Status
@@ -447,7 +494,7 @@ func (v *probeView) addAnswer(d *probeDay, it probeItem, t int64, u *visitor, r 
 	switch {
 	case r.mute || it.Flags&probeInPath == 0:
 		ans.NUnknown++
-	case v.sites[host].everything():
+	case v.sites[host].everything(php):
 		ans.NPage++
 		if v.pages[host] == nil {
 			v.pages[host] = map[string]bool{}
@@ -465,10 +512,10 @@ func (v *probeView) addAnswer(d *probeDay, it probeItem, t int64, u *visitor, r 
 	}
 	if a.N++; a.Why == "" || a.Why == "unknown" {
 		a.Name, a.Kind = r.name, r.kind
-		switch h := v.sites[host]; {
+		switch {
 		case r.mute || it.Flags&probeInPath == 0:
 			a.Why = "unknown"
-		case h != nil && h.nNone > 0:
+		case v.sites[host].saysNo(php):
 			a.Why = "differs" // it says no to others
 		default:
 			a.Why = "few" // too little to compare with
@@ -488,7 +535,7 @@ func (v *probeView) addOwn(d *probeDay, it probeItem, t int64, u *visitor, r *pr
 	o.N++
 	o.Last = max(o.Last, t)
 	o.Kinds[r.kind]++
-	if answered(it.Status) && !r.mute && it.Flags&probeInPath != 0 && !v.sites[d.hosts[it.Host]].everything() {
+	if answered(it.Status) && !r.mute && it.Flags&probeInPath != 0 && !v.sites[d.hosts[it.Host]].everything(it.Flags&probePHP != 0) {
 		o.Look++
 	}
 }
@@ -500,7 +547,7 @@ func (v *probeView) result() *probeResult {
 		if u.own > 0 {
 			continue
 		}
-		if u.lost > 0 && u.lost >= ordinaryShare*u.all {
+		if u.quarters >= ordinaryQuarters && u.lost >= ordinaryShare*u.all {
 			res.Ban.Ordinary = append(res.Ban.Ordinary, banned{u.IP, u.CC, u.all, u.lost})
 		}
 		if u.N == 0 {

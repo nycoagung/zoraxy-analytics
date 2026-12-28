@@ -4,7 +4,7 @@
 // core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 const KINDS = {
   secret: 'secret files', wp: 'WordPress', inject: 'code injection', trick: 'path tricks',
-  admin: 'control pages', tool: 'scanner tools',
+  admin: 'control pages', door: 'back doors', tool: 'scanner tools',
 };
 // The ban of the preview: probes, within minutes, for hours. The server takes no more than BAN_MAX.
 const BAN_USUAL = [3, 10, 24];

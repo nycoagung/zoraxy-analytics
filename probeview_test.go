@@ -215,10 +215,10 @@ func TestBanOfAnOrdinaryVisitorStandsOut(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		at(t, st, "0 10:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 10:00 203.0.113.5 GET www.example.com/.env 404")
 	}
-	for i := 0; i < 60; i++ {
-		at(t, st, "0 11:00 198.51.100.7 GET www.example.com/news 200")
+	for i := 0; i < 20; i++ { // in three quarters of an hour
+		at(t, st, "0 11:00 198.51.100.7 GET www.example.com/news 200", "0 11:15 198.51.100.7 GET www.example.com/news 200", "0 11:44 198.51.100.7 GET www.example.com/news 200")
 	}
-	at(t, st, "0 11:00 203.0.113.5 GET www.example.com/ 200")
+	at(t, st, "0 11:00 203.0.113.5 GET www.example.com/ 200", "0 11:15 203.0.113.5 GET www.example.com/ 200", "0 11:44 203.0.113.5 GET www.example.com/ 200")
 	b := look(st, 0, 1).Ban
 	if b.Addresses != 2 || len(b.Ordinary) != 1 || b.Ordinary[0].IP != "198.51.100.7" || b.Ordinary[0].Lost != 60 || b.Ordinary[0].N != 3 {
 		t.Errorf("%+v", b)
@@ -774,9 +774,94 @@ func TestScannerIsNoOrdinaryVisitorInAShortPeriod(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404")
 	}
-	at(t, st, "0 10:45 203.0.113.5 GET www.example.com/ 200")
+	at(t, st, "0 10:15 203.0.113.5 GET www.example.com/ 200", "0 10:30 203.0.113.5 GET www.example.com/ 200", "0 10:45 203.0.113.5 GET www.example.com/ 200")
 	r := look(st, 0, 1, func(q *probeQuery) { q.from, q.to = q.from+10*hourMs+40*60000, q.from+11*hourMs })
 	if r.Ban.Lost != 1 || len(r.Ban.Ordinary) != 0 {
 		t.Errorf("%+v", r.Ban)
+	}
+}
+
+// A web server in front of PHP often says "not found" only to .php paths and
+// sends its start page for every other one. The first says nothing about the
+// second.
+func TestAnswersToPHPPathsAreJudgedApart(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 01:00 203.0.113.5 GET cloud.example.com/.env 200", "0 01:00 203.0.113.5 GET cloud.example.com/.git/config 200", "0 01:00 203.0.113.5 GET cloud.example.com/docker-compose.yml 200",
+		"0 01:00 203.0.113.5 GET cloud.example.com/wp-config.php.bak 200")
+	for i := 0; i < 9; i++ {
+		at(t, st, fmt.Sprintf("0 01:01 203.0.113.5 GET cloud.example.com/%d/phpinfo.php 404", i))
+	}
+	if a := look(st, 0, 1).Answers; a.NLook != 0 || a.NPage != 4 {
+		t.Errorf("the start page is taken for an answer: %+v", a.Look)
+	}
+	// but a script that is there is none of the start pages
+	at(t, st, "0 02:00 203.0.113.5 GET cloud.example.com/alfanew.php 200")
+	if a := look(st, 0, 1).Answers; a.NLook != 1 || a.Look[0].Path != "/alfanew.php" || a.Look[0].Why != "differs" {
+		t.Errorf("a planted script is not shown: %+v", a.Look)
+	}
+	// a site that sends its start page for .php paths as well
+	for _, p := range []string{".env", "phpinfo.php", "alfanew.php"} {
+		at(t, st, "0 03:00 203.0.113.5 GET app.example.com/"+p+" 200")
+	}
+	if a := look(st, 0, 1).Answers; a.NLook != 1 || a.NPage != 7 {
+		t.Errorf("%d to look at, %d normal pages: %+v", a.NLook, a.NPage, a.Look)
+	}
+	// and one of which only a POST to a .php path is known
+	for _, line := range []string{"GET one.example.com/.env", "GET one.example.com/.git/config", "GET one.example.com/docker-compose.yml", "POST one.example.com/alfanew.php"} {
+		at(t, st, "0 03:00 203.0.113.5 "+line+" 200")
+	}
+	if a := look(st, 0, 1).Answers; a.NLook != 1 || a.NPage != 11 {
+		t.Errorf("a POST: %d to look at, %d normal pages: %+v", a.NLook, a.NPage, a.Look)
+	}
+	// one that has PHP's settings page under two names, and passwords
+	for _, p := range []string{".env", "phpinfo.php", "_profiler/phpinfo"} {
+		at(t, st, "0 03:00 203.0.113.5 GET two.example.com/"+p+" 200")
+	}
+	if a := look(st, 0, 1).Answers; a.NLook != 4 || a.NPage != 11 {
+		t.Errorf("two programs: %d to look at, %d normal pages: %+v", a.NLook, a.NPage, a.Look)
+	}
+	// "not found" to a .php path only: that is little to compare /.env with
+	at(t, st, "0 04:00 203.0.113.5 GET new.example.com/.env 200", "0 04:00 203.0.113.5 GET new.example.com/phpinfo.php 404")
+	for _, a := range look(st, 0, 1).Answers.Look {
+		if a.Host == "new.example.com" && a.Why != "few" {
+			t.Errorf("%+v", a)
+		}
+	}
+}
+
+// Many scanners read the whole site as well, within a minute or two. A person
+// or a monitor keeps coming.
+func TestOrdinaryVisitorKeepsComing(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	for i := 0; i < 3; i++ {
+		at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:00 198.51.100.7 GET www.example.com/.env 404")
+	}
+	at(t, st, "0 11:20 203.0.113.5 GET www.example.com/old 404", "0 11:40 203.0.113.5 GET www.example.com/old 404", "0 12:00 203.0.113.5 GET www.example.com/old 404")
+	for i := 0; i < 90; i++ {
+		at(t, st, fmt.Sprintf("0 10:%02d 203.0.113.5 GET www.example.com/page 200", 14+i/45)) // over a quarter past
+		for j := 0; j < 4; j++ {
+			at(t, st, fmt.Sprintf("0 %02d:%02d 198.51.100.7 GET www.example.com/page 200", 10+(i+1)/60, (i+1)%60))
+		}
+	}
+	r := look(st, 0, 1)
+	if r.Ban.Lost != 90+360 {
+		t.Errorf("%d lost", r.Ban.Lost)
+	}
+	if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].IP != "198.51.100.7" || r.Ban.NOrdinary != 1 {
+		t.Errorf("%+v", r.Ban.Ordinary)
+	}
+	// also when only the last minutes are on show
+	r = look(st, 0, 1, func(q *probeQuery) { q.from, q.to = q.from+11*hourMs+20*60000, q.from+11*hourMs+31*60000 })
+	if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].Lost != 44 {
+		t.Errorf("short period: %+v", r.Ban)
+	}
+}
+
+func TestPathsThatGoToPHP(t *testing.T) {
+	for path, want := range map[string]bool{"/a.php": true, "/A.PHP7": true, "/x/b.phtml": true, "/index.php/apps/files": true, "/a%2Ephp": true, "/.php": true, "/gecko.phpa": true,
+		"/": false, "/php": false, "/php/a.txt": false, "/wp-config.php~": false, "/wp-config.php.bak": false, "/a.phpx.org": false, "/.env": false} {
+		if toPHP(path) != want {
+			t.Errorf("%s: %v", path, !want)
+		}
 	}
 }

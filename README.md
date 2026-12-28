@@ -147,11 +147,12 @@ filters, and shows:
   should give away that got a success status (2xx), by site and path.
 - **Suspicious addresses**: country, first and last probe, number of probes,
   sites tried and the kinds of probe (secret files, WordPress, code
-  injection, path tricks, control pages, scanner tools).
+  injection, path tricks, control pages, back doors, scanner tools).
 - **What a ban would have done**: for example, 3 probes in 10 minutes = banned
   for 24 hours. It counts the addresses banned, the probes stopped and the
   ordinary requests lost, and names the addresses that would lose far more
-  than they sent probes, which are likely people.
+  than they sent probes, in at least three different quarters of an hour.
+  Those are likely people; a scanner reads a whole site in one go.
 - **Your own addresses** (`own_ips`), counted nowhere else in this view. The
   list as it is now is used for older days too.
 
@@ -164,7 +165,9 @@ however many: programs that sync files or poll a home server cause thousands.
 A path is read up to three encodings deep (`%252e%252e%252f` is `../`), and a
 WordPress route in both of its forms (`/wp-json/...` and `?rest_route=/...`).
 Some requests are ordinary where the software is installed, such as
-`/wp-login.php`; they count only where the site answers "not found". What a
+`/wp-login.php`; they count only where the site answers "not found". Back
+doors are scripts that intruders leave on a server; the list has only names
+that no ordinary site gives a page, so not every such scan is seen. What a
 user agent claims to be ("Googlebot") excuses nothing. Services that look at
 the whole internet, such as Censys and Shodan, are not counted: they ask for
 the front page.
@@ -177,7 +180,8 @@ What it cannot know:
   site that says yes to probes for three or more unrelated programs, and more
   often than it says "not found", is taken to send its normal page, and is
   listed apart. That is likely, not certain, and a real file on such a site
-  would look the same. Open the path yourself to be sure.
+  would look the same. Open the path yourself to be sure. Many servers say
+  "not found" only to `.php` paths, so those are not held against the others.
 - Whether a probe in the query or the user agent did anything, or a call to
   `/wp-json/batch/v1`, which answers 207 also on a patched site. These are
   listed apart as well.

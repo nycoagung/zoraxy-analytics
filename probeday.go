@@ -45,6 +45,7 @@ const (
 	probeBlocked              // refused by a rule of Zoraxy
 	probeUnlogged             // no access log line: the answer is not known
 	probeHidden               // a proxy did not say who the visitor is
+	probePHP                  // the path is one that a web server hands to PHP
 	probeFlagsEnd
 )
 
@@ -195,7 +196,7 @@ func (d *probeDay) add(e *Event) {
 		on   bool
 		flag uint8
 	}{{inPath, probeInPath}, {e.Method == http.MethodGet || e.Method == http.MethodHead, probePlain}, {e.Blocked(), probeBlocked},
-		{unlogged, probeUnlogged}, {hidden, probeHidden}} {
+		{unlogged, probeUnlogged}, {hidden, probeHidden}, {r != nil && toPHP(e.Path), probePHP}} {
 		if f.on {
 			it.Flags |= f.flag
 		}

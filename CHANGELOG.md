@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.9.1
+
+- Suspicious: "not found" to a `.php` path is no longer held against other
+  paths. Many servers send their start page for every address except those,
+  and such a page for `/.env` was listed under "Check these paths".
+- Suspicious: new kind **back doors**, scripts that intruders leave on a
+  server and that scanners look for by name. Stored days are counted again,
+  so the first look at a long period takes longer once.
+- Suspicious: "Look at these first" lists only addresses whose ordinary
+  requests came in three or more different quarters of an hour. Scanners that
+  also read the whole site in one go were listed too.
+
 ## 1.9.0
 
 - New view **Suspicious**, beside the title: who is probing your sites for

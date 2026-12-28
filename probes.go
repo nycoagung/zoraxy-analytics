@@ -31,10 +31,11 @@ const (
 	kindInject = "inject" // code in the request
 	kindTrick  = "trick"  // a path that leads out of the site
 	kindAdmin  = "admin"  // login and control pages of other software
+	kindDoor   = "door"   // scripts that intruders leave to come back
 	kindTool   = "tool"   // a scanner that names itself
 )
 
-var probeKinds = []string{kindSecret, kindWP, kindInject, kindTrick, kindAdmin, kindTool}
+var probeKinds = []string{kindSecret, kindWP, kindInject, kindTrick, kindAdmin, kindDoor, kindTool}
 
 // when says which requests that fit a pattern count as a probe.
 type when int
@@ -138,6 +139,18 @@ var probeRules = []probeRule{
 		file: []string{"setup.cgi"}, tail: []string{"remote/fgt_lang", "boaform/admin/formlogin", "cgi-bin/luci/;stok=/locale",
 			"dana-na/auth/url_default/welcome.cgi", "owa/auth/logon.aspx"},
 		like: []string{"/boaform/admin/formLogin", "/cgi-bin/luci/", "/remote/fgt_lang?lang=x"}},
+
+	// Only names that no ordinary site gives a page. Such scanners also try
+	// about.php, alfa.php and a hundred more that one might.
+	{id: "webshell", kind: kindDoor, group: "webshell", name: "back door left by an intruder",
+		file: []string{"alfa-rex.php", "alfa-rex.php7", "alfa-rex2.php7", "alfanew.php", "alfanew.php7", "alfa-ioxi.php", "ioxi-o.php", ".alf.php",
+			"gecko.phpa", "gecko-new.php", "gecko-litespeed.php", "adminfuns.php", "moddofuns.php", "filefuns.php", "hplfuns.php",
+			"wp-conflg.php", "conflg.php", "wp-good.php", "wp-wlx.php", "wp-xmc.php", "wp-menhu.php", "wp-yich.php", "yich.php", "wp-fmfile.php",
+			"wp-matcha1.php", "wp-classs-editor.php", "xmrlpc.php", "xmlrc.php", "xmlpc.php", "lock360.php", "shadow-bot.php", "ehp-sarang.php",
+			"priv8.php", "pwnd.php", "lufix.php", "xl9.php", "wso.php", "zwso.php", "b374k.php", "hehehehe.php", "3pjcpmfsd8b.php", "txets.php",
+			"shell20211028.php", "wpr_shell.php", "0byte.php", "hbypass.php", "baxa1.php", "baxa1.php8", "makeasmtp.php", "mer_gagal.php",
+			"achuchiry.php", "bdkr28wp.php"},
+		like: []string{"/alfanew.php7", "/wp-content/uploads/wp-conflg.php"}},
 
 	// Services that look at the whole internet (Censys, Shodan) are not here:
 	// they ask for the front page, and Traffic lists them.
@@ -344,6 +357,24 @@ func findProbe(path, query, ua string) (r *probeRule, inPath bool) {
 		return r, inPath
 	}
 	return byUA, false
+}
+
+// toPHP reports whether a web server would hand a path to PHP: a part of it
+// ends in .php, .php7, .phtml and the like, but not in .php~.
+func toPHP(path string) bool {
+	p, _ := plainForm(path)
+	for more := true; more; {
+		var part string
+		part, p, more = strings.Cut(p, "/")
+		ext := part[strings.LastIndexByte(part, '.')+1:]
+		if len(ext) == len(part) { // no dot
+			continue
+		}
+		if kind, ok := strings.CutPrefix(ext, "php"); ok && (kind == "" || len(kind) == 1 && (letter(kind[0]) || kind[0] >= '0' && kind[0] <= '9')) || ext == "phtml" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasAny(s string, list []string) bool {
