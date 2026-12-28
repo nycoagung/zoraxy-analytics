@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"reflect"
@@ -50,9 +52,12 @@ func event(t *testing.T, line string) *Event {
 	return e
 }
 
+// missing are pages of three different programs, ordinary where one is installed.
+var missing = []string{"/wp-login.php", "/phpmyadmin/", "/manager/html"}
+
 // look asks for the days from..to (as in "at"), with the usual ban.
 func look(st *Store, from, to int64, change ...func(*probeQuery)) *probeResult {
-	q := probeQuery{from: savedTestDay() + from*dayMs, to: savedTestDay() + to*dayMs, limit: 3, window: 10 * 60000, ban: 24 * hourMs}
+	q := probeQuery{from: savedTestDay() + from*dayMs, to: savedTestDay() + to*dayMs, banRule: banRule{3, 10 * 60000, 24 * hourMs}}
 	for _, fn := range change {
 		fn(&q)
 	}
@@ -166,7 +171,7 @@ func TestAnswersAreJudgedOverAWeek(t *testing.T) {
 func TestBanPreview(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	at(t, st,
-		// the third probe in ten minutes begins a ban; it still got through itself
+		// the third probe in ten minutes begins a ban, and is stopped itself
 		"0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:04 203.0.113.5 GET www.example.com/.env.bak 404",
 		"0 10:05 203.0.113.5 GET www.example.com/ 200", // before the ban
 		"0 10:09 203.0.113.5 GET www.example.com/.git/config 404",
@@ -174,14 +179,14 @@ func TestBanPreview(t *testing.T) {
 		"0 10:11 203.0.113.5 GET www.example.com/about 200", "0 10:12 203.0.113.5 GET www.example.com/x 404",
 		"0 10:13 203.0.113.5 GET www.example.com/y 403 blacklist", // Zoraxy refused it already
 		// too slow: never three in ten minutes
-		"0 10:00 203.0.113.6 GET www.example.com/.env 404", "0 10:06 203.0.113.6 GET www.example.com/.env 404", "0 10:12 203.0.113.6 GET www.example.com/.env 404",
+		"0 10:00 203.0.113.6 GET www.example.com/.env 404", "0 10:06 203.0.113.6 GET www.example.com/.env.bak 404", "0 10:12 203.0.113.6 GET www.example.com/.git/config 404",
 		"0 10:13 203.0.113.6 GET www.example.com/ 200",
 	)
 	b := look(st, 0, 1).Ban
-	if b.Addresses != 1 || b.Stopped != 1 || b.Of != 7 || b.Lost != 1 || b.Refused != 1 || b.Blocked != 1 {
+	if b.Addresses != 1 || b.Stopped != 2 || b.Of != 7 || b.Lost != 1 || b.Refused != 1 || b.Blocked != 1 {
 		t.Errorf("%+v", b)
 	}
-	if b := look(st, 0, 1, func(q *probeQuery) { q.limit = 1 }).Ban; b.Addresses != 2 || b.Stopped != 5 || b.Lost != 3 {
+	if b := look(st, 0, 1, func(q *probeQuery) { q.limit = 1 }).Ban; b.Addresses != 2 || b.Stopped != 7 || b.Lost != 3 {
 		t.Errorf("banned at the first probe: %+v", b)
 	}
 	if b := look(st, 0, 1, func(q *probeQuery) { q.window = 15 * 60000 }).Ban; b.Addresses != 2 {
@@ -193,7 +198,7 @@ func TestBanPreview(t *testing.T) {
 func TestBanAcrossMidnight(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	at(t, st,
-		"0 23:40 203.0.113.5 GET www.example.com/.env 404", "0 23:41 203.0.113.5 GET www.example.com/.env 404", "0 23:42 203.0.113.5 GET www.example.com/.env 404",
+		"0 23:40 203.0.113.5 GET www.example.com/.env 404", "0 23:41 203.0.113.5 GET www.example.com/.env.bak 404", "0 23:42 203.0.113.5 GET www.example.com/.git/config 404",
 		// no probe on this day: it is known by the day before alone
 		"1 08:00 203.0.113.5 GET www.example.com/ 200", "1 23:41 203.0.113.5 GET www.example.com/ 200", "1 23:43 203.0.113.5 GET www.example.com/ 200",
 	)
@@ -212,8 +217,8 @@ func TestBanAcrossMidnight(t *testing.T) {
 // People and monitors that would lose far more than was gained come first.
 func TestBanOfAnOrdinaryVisitorStandsOut(t *testing.T) {
 	st := openStore(t, t.TempDir())
-	for i := 0; i < 3; i++ {
-		at(t, st, "0 10:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 10:00 203.0.113.5 GET www.example.com/.env 404")
+	for i, page := range missing {
+		at(t, st, "0 10:00 198.51.100.7 GET www.example.com"+page+" 404", fmt.Sprintf("0 10:00 203.0.113.5 GET www.example.com/%d/.env 404", i))
 	}
 	for i := 0; i < 30; i++ { // in three quarters of an hour
 		for _, min := range []string{"00", "15", "44"} {
@@ -240,7 +245,7 @@ func TestBanOfAnOrdinaryVisitorStandsOut(t *testing.T) {
 func TestOwnAddressesAreApart(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	for i := 0; i < 4; i++ {
-		at(t, st, "0 10:00 198.51.100.7 GET www.example.com/.env 200", "0 10:00 2001:db8:1::9 GET www.example.com/.env 404", "0 10:00 203.0.113.5 GET www.example.com/.env 404")
+		at(t, st, "0 10:00 198.51.100.7 GET www.example.com/.env 200", "0 10:00 2001:db8:1::9 GET www.example.com/.env 404", fmt.Sprintf("0 10:00 203.0.113.5 GET www.example.com/%d/.env 404", i))
 	}
 	r := look(st, 0, 1, own("198.51.100.0/24", " 2001:db8:1::/48", "192.0.2.1"))
 	if r.Probes != 4 || r.Addresses != 1 || r.Rows[0].IP != "203.0.113.5" || r.Ban.Addresses != 1 || r.Ban.Of != 4 || r.Answers.NLook+r.Answers.NPage+r.Answers.NUnknown != 0 {
@@ -301,7 +306,7 @@ func TestSuspiciousWithFilters(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	at(t, st,
 		"0 10:00 203.0.113.5 GET app.example.com/.env 200", "0 10:00 203.0.113.5 GET app.example.com/.git/config 200", "0 10:00 203.0.113.5 GET app.example.com/actuator/env 200",
-		"0 10:01 203.0.113.6 GET www.example.com/.env 404", "0 10:02 203.0.113.6 GET www.example.com/.env 404", "0 10:03 203.0.113.6 GET www.example.com/.env 404", "0 10:04 203.0.113.6 GET www.example.com/ 200",
+		"0 10:01 203.0.113.6 GET www.example.com/.env 404", "0 10:02 203.0.113.6 GET www.example.com/.env.bak 404", "0 10:03 203.0.113.6 GET www.example.com/.git/config 404", "0 10:04 203.0.113.6 GET www.example.com/ 200",
 	)
 	at(t, st, "2 10:00 198.51.100.1 GET www.example.com/ 200", "3 10:00 198.51.100.1 GET www.example.com/ 200")
 	file := openStore(t, st.dir)
@@ -317,7 +322,7 @@ func TestSuspiciousWithFilters(t *testing.T) {
 			t.Errorf("%s, one site: %+v", name, r)
 		}
 		// one path alone would not show that the site answers everything
-		if r := look(st, 0, 1, with("path", "/.env")); r.Probes != 4 || r.Answers.NPage != 1 || r.Answers.NLook != 0 {
+		if r := look(st, 0, 1, with("path", "/.env")); r.Probes != 2 || r.Answers.NPage != 1 || r.Answers.NLook != 0 {
 			t.Errorf("%s, one path: %+v", name, r.Answers)
 		}
 		if a, b := look(st, 0, 1, with("cc", "NL")), look(st, 0, 1); !reflect.DeepEqual(a, b) {
@@ -471,7 +476,7 @@ func TestProbeSummaryIsBounded(t *testing.T) {
 func TestSavedProbesAreToppedUp(t *testing.T) {
 	dir := t.TempDir()
 	st := openStore(t, dir)
-	at(t, st, "0 23:00 203.0.113.5 GET www.example.com/.env 404", "0 23:01 203.0.113.5 GET www.example.com/.env 404", "0 23:02 203.0.113.5 GET www.example.com/.env 404",
+	at(t, st, "0 23:00 203.0.113.5 GET www.example.com/.env 404", "0 23:01 203.0.113.5 GET www.example.com/.env.bak 404", "0 23:02 203.0.113.5 GET www.example.com/.git/config 404",
 		"1 01:00 203.0.113.5 GET www.example.com/a 200")
 	if b := look(st, 1, 2).Ban; b.Lost != 1 {
 		t.Fatalf("before: %+v", b)
@@ -505,7 +510,7 @@ func TestProbesWithoutAnAddress(t *testing.T) {
 func TestProbesAPI(t *testing.T) {
 	a, st := testApp(t)
 	a.cfg.OwnIPs, a.cfg.StoreQuery, a.cfg.MaskIPs = []string{"198.51.100.0/24"}, true, false
-	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:01 203.0.113.5 GET www.example.com/.env 404", "0 10:02 203.0.113.5 GET www.example.com/.env 200",
+	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:01 203.0.113.5 GET www.example.com/.env.bak 404", "0 10:02 203.0.113.5 GET www.example.com/.git/config 200",
 		"0 10:03 203.0.113.5 GET www.example.com/ 200", "0 12:00 203.0.113.5 GET www.example.com/ 200", "0 10:00 198.51.100.7 GET www.example.com/.env 404")
 	h := a.routes()
 	get := func(method, params, site string) *httptest.ResponseRecorder {
@@ -552,7 +557,7 @@ func TestProbesAPI(t *testing.T) {
 	if out.Rule.N != 3 || out.Rule.Min != 10 || out.Rule.H != 24 {
 		t.Errorf("the usual ban: %+v", out.Rule)
 	}
-	if out := ask(period + "&ban_n=2&ban_min=5&ban_h=1"); out.Rule.N != 2 || out.Rule.Min != 5 || out.Rule.H != 1 || out.Ban.Stopped != 1 || out.Ban.Lost != 1 {
+	if out := ask(period + "&ban_n=2&ban_min=5&ban_h=1"); out.Rule.N != 2 || out.Rule.Min != 5 || out.Rule.H != 1 || out.Ban.Stopped != 2 || out.Ban.Lost != 1 {
 		t.Errorf("another ban: %+v %+v", out.Rule, out.Ban)
 	}
 	for _, bad := range []string{"&ban_n=0&ban_min=0&ban_h=0", "&ban_n=21&ban_min=61&ban_h=25", "&ban_n=x&ban_min=-1&ban_h=1e9"} {
@@ -562,6 +567,14 @@ func TestProbesAPI(t *testing.T) {
 	}
 	if out := ask(period + "&f.ip=203.0.113.9"); out.Probes != 0 {
 		t.Errorf("the filter is not used: %+v", out)
+	}
+	for name, change := range map[string]func(*Config){"ban_skip_hosts": func(c *Config) { c.BanSkipHosts = []string{"www.example.com"} },
+		"trusted_proxies": func(c *Config) { c.TrustedProxies = []string{"203.0.113.5"} }} {
+		was := a.pipe
+		if a.pipe = banPipe(t, change); ask(period).Ban.Addresses != 0 {
+			t.Errorf("the preview does not know %s", name)
+		}
+		a.pipe = was
 	}
 	if out := ask("range=30m"); out.Range != "30m" || out.Final || out.Probes != 0 {
 		t.Errorf("realtime: %+v", out)
@@ -598,12 +611,17 @@ func TestPageKnowsTheProbes(t *testing.T) {
 	if !reflect.DeepEqual(named, probeKinds) {
 		t.Errorf("the page names %v, the server has %v", named, probeKinds)
 	}
-	for _, want := range []string{
-		fmt.Sprintf("const BAN_USUAL = [%d, %d, %d];", banN.usual, banMin.usual, banH.usual),
-		fmt.Sprintf("const BAN_MAX = [%d, %d, %d];", banN.max, banMin.max, banH.max),
+	for file, want := range map[string]string{
+		"probes.js": fmt.Sprintf("const BAN_MAX = [%d, %d, %d];", banN.max, banMin.max, banH.max),
+		"core.js":   "const BANNED = '" + bannedClass + "';",
 	} {
-		if !strings.Contains(js, want) {
-			t.Errorf("the page does not say %s", want)
+		if !strings.Contains(read(file), want) {
+			t.Errorf("%s does not say %s", file, want)
+		}
+	}
+	for _, why := range []string{offConfig, offError, offZoraxy} {
+		if !regexp.MustCompile(`(?s)const BAN_OFF = \{[^}]*\b` + why + `: '`).MatchString(js) {
+			t.Errorf("the page has no words for a ban that is off because of %q", why)
 		}
 	}
 	if !strings.Contains(read("index.html"), `<script src="probes.js"></script>`) {
@@ -611,13 +629,90 @@ func TestPageKnowsTheProbes(t *testing.T) {
 	}
 }
 
-// A ban gains nothing where a rule of Zoraxy had refused the probe already.
+// A ban gains nothing where a rule of Zoraxy had refused the probe already, and
+// the plugin is not asked about such a request, so it brings no ban either.
 func TestBanDoesNotCountWhatZoraxyRefused(t *testing.T) {
 	st := openStore(t, t.TempDir())
-	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 403 blacklist", "0 10:01 203.0.113.5 GET www.example.com/.env 403 blacklist",
-		"0 10:02 203.0.113.5 GET www.example.com/.env 403 blacklist", "0 10:03 203.0.113.5 GET www.example.com/.env 403 blacklist", "0 10:04 203.0.113.5 GET shop.example.com/.env 404")
-	r := look(st, 0, 1)
-	if b := r.Ban; r.Probes != 5 || b.Addresses != 1 || b.Stopped != 1 || b.Of != 1 || b.Blocked != 1 {
+	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 403 blacklist", "0 10:01 203.0.113.5 GET www.example.com/.env.bak 403 blacklist",
+		"0 10:02 203.0.113.5 GET www.example.com/.git/config 403 blacklist", "0 10:03 203.0.113.5 GET shop.example.com/.env 404")
+	if r := look(st, 0, 1); r.Probes != 4 || r.Ban.Addresses != 0 || r.Ban.Of != 1 {
+		t.Errorf("%d probes, %+v", r.Probes, r.Ban)
+	}
+	at(t, st, "0 10:04 203.0.113.5 GET shop.example.com/.env.bak 404", "0 10:05 203.0.113.5 GET shop.example.com/.git/config 404",
+		"0 10:06 203.0.113.5 GET www.example.com/.env 403 blacklist", "0 10:07 203.0.113.5 GET shop.example.com/.env 404")
+	e := event(t, "0 10:08 203.0.113.5 GET www.example.com/about 403 blacklist")
+	e.Src = "log" // refused before Zoraxy asks the plugin
+	st.Add(e)
+	if r := look(st, 0, 1); r.Probes != 8 || r.Ban.Addresses != 1 || r.Ban.Stopped != 2 || r.Ban.Of != 4 || r.Ban.Blocked != 2 {
+		t.Errorf("%d probes, %+v", r.Probes, r.Ban)
+	}
+}
+
+// While a ban is on, its refusals are in the log. The preview goes on as if
+// they had got through, or it would show less the better the ban works.
+func TestPreviewWhileABanIsOn(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:01 203.0.113.5 GET www.example.com/.env.bak 404", "0 10:02 203.0.113.5 GET www.example.com/.git/config 403 "+bannedClass,
+		"0 10:03 203.0.113.5 GET www.example.com/.aws/credentials 403 "+bannedClass, "0 10:04 203.0.113.5 GET www.example.com/about 403 "+bannedClass,
+		"0 10:05 203.0.113.5 GET www.example.com/ 403 blacklist")
+	for limit, want := range map[int]banPreview{3: {Addresses: 1, Stopped: 2, Of: 4, Lost: 1, Blocked: 1}, 4: {Addresses: 1, Stopped: 1, Of: 4, Lost: 1, Blocked: 1}, 5: {Of: 4}} {
+		want.Ordinary = []banned{}
+		if b := look(st, 0, 1, func(q *probeQuery) { q.limit = limit }).Ban; !reflect.DeepEqual(b, want) {
+			t.Errorf("at %d probes: %+v", limit, b)
+		}
+	}
+}
+
+// A page that is missing is a probe also when the ban refused the request
+// before the site could say so. Otherwise a scanner that asks for nothing else
+// would look like a visitor who lost ordinary pages.
+func TestRefusedPagesThatAreNotThere(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/wp-login.php 404", "0 10:01 203.0.113.5 GET www.example.com/phpmyadmin/ 404", "0 10:02 203.0.113.5 GET www.example.com/manager/html 404")
+	for i := 0; i < 300; i++ {
+		at(t, st, fmt.Sprintf("0 %d:%02d 203.0.113.5 GET www.example.com/wp-login.php 403 %s", 11+i/60, i%60, bannedClass))
+	}
+	if r := look(st, 0, 1); r.Probes != 303 || r.Ban.Stopped != 300 || r.Ban.Lost != 0 || len(r.Ban.Ordinary) != 0 || r.Answers.NLook != 0 {
+		t.Errorf("%d probes, %+v", r.Probes, r.Ban)
+	}
+}
+
+// What the ban does not count brings none in the preview either: requests on
+// sites without the tag, and those that store files.
+func TestPreviewCountsWhatTheBanCounts(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	for i := 0; i < 5; i++ {
+		e := event(t, fmt.Sprintf("0 10:0%d 203.0.113.5 GET untagged.example.com/%d/.env 404", i, i))
+		e.Src = "log"
+		st.Add(e)
+		at(t, st, fmt.Sprintf("0 10:0%d 203.0.113.6 PUT files.example.com/%d/.env 201", i, i), fmt.Sprintf("0 10:0%d 203.0.113.7 GET www.example.com/%d/.env 404", i, i),
+			fmt.Sprintf("0 10:0%d 203.0.113.8 GET www.example.com/%d/.env 404", i, i), fmt.Sprintf("0 10:0%d 203.0.113.9 GET www.example.com/%d/wp-login.php 404", i, i))
+	}
+	safe := func(q *probeQuery) { q.safe = parsePrefixes([]string{"203.0.113.8"}) } // a trusted proxy, say
+	if r := look(st, 0, 1, safe); r.Probes != 25 || r.Ban.Addresses != 1 || r.Ban.Stopped != 3 {
+		t.Errorf("%d probes, %+v", r.Probes, r.Ban)
+	}
+}
+
+// The list of WordPress users is also asked for by its own pages: a probe to
+// look at, but for the ban an ordinary request.
+func TestPreviewTakesWordPressPagesForOrdinary(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:01 203.0.113.5 GET www.example.com/.env.bak 404", "0 10:02 203.0.113.5 GET www.example.com/.git/config 404",
+		"0 10:03 203.0.113.5 GET www.example.com/wp-json/wp/v2/users 200", "0 10:04 203.0.113.5 GET www.example.com/about 200")
+	if r := look(st, 0, 1); r.Probes != 4 || r.Ban.Of != 3 || r.Ban.Stopped != 1 || r.Ban.Lost != 2 {
+		t.Errorf("%d probes, %+v", r.Probes, r.Ban)
+	}
+}
+
+// Sites without the ban are left out of its preview as well.
+func TestPreviewLeavesOutSitesWithoutTheBan(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 10:00 203.0.113.5 GET free.example.com/.env 404", "0 10:01 203.0.113.5 GET free.example.com/.env.bak 404", "0 10:02 203.0.113.5 GET free.example.com/.git/config 404",
+		"0 10:03 203.0.113.6 GET www.example.com/.env 404", "0 10:04 203.0.113.6 GET www.example.com/.env.bak 404", "0 10:05 203.0.113.6 GET www.example.com/.git/config 404",
+		"0 10:06 203.0.113.6 GET free.example.com/about 200", "0 10:07 203.0.113.6 GET free.example.com/.env 404")
+	r := look(st, 0, 1, func(q *probeQuery) { q.skip = map[string]bool{"free.example.com": true} })
+	if b := r.Ban; r.Probes != 7 || b.Addresses != 1 || b.Stopped != 1 || b.Lost != 0 {
 		t.Errorf("%d probes, %+v", r.Probes, b)
 	}
 }
@@ -680,7 +775,7 @@ func TestLongListOfAnswersIsCutFairly(t *testing.T) {
 // Everybody comes from a new address: the answer stays small, and all probes
 // are counted.
 func TestVisitorsOfOneAnswerAreBounded(t *testing.T) {
-	v := newProbeView(probeQuery{to: 100 * dayMs, limit: 3, window: 1, ban: hourMs}, nil)
+	v := newProbeView(probeQuery{to: 100 * dayMs, banRule: banRule{3, 1, hourMs}}, nil)
 	n := 0
 	for day := int64(0); n <= maxVisitors+maxProbeIPs; day++ {
 		d := newProbeDay(day * dayMs)
@@ -783,7 +878,7 @@ func TestRequestsDuringARebuild(t *testing.T) {
 func TestScannerIsNoOrdinaryVisitorInAShortPeriod(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	for i := 0; i < 50; i++ {
-		at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404")
+		at(t, st, fmt.Sprintf("0 10:00 203.0.113.5 GET www.example.com/%d/.env 404", i))
 	}
 	at(t, st, "0 10:15 203.0.113.5 GET www.example.com/ 200", "0 10:30 203.0.113.5 GET www.example.com/ 200", "0 10:45 203.0.113.5 GET www.example.com/ 200")
 	r := look(st, 0, 1, func(q *probeQuery) { q.from, q.to = q.from+10*hourMs+40*60000, q.from+11*hourMs })
@@ -931,7 +1026,7 @@ func TestOwnProbeOfAPlantedScript(t *testing.T) {
 func TestOrdinaryVisitorKeepsComing(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	for i := 0; i < 3; i++ {
-		at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:00 198.51.100.7 GET www.example.com/.env 404")
+		at(t, st, fmt.Sprintf("0 10:00 203.0.113.5 GET www.example.com/%d/.env 404", i), fmt.Sprintf("0 10:00 198.51.100.7 GET www.example.com/%d/.env 404", i))
 	}
 	at(t, st, "0 11:20 203.0.113.5 GET www.example.com/old 404", "0 11:40 203.0.113.5 GET www.example.com/old 404", "0 12:00 203.0.113.5 GET www.example.com/old 404")
 	for i := 0; i < 90; i++ {
@@ -961,7 +1056,7 @@ func TestOrdinaryVisitorKeepsComing(t *testing.T) {
 // A monitor that asks once a minute stands out for an hour as for a day.
 func TestMonitorStandsOutInAnyPeriod(t *testing.T) {
 	st := openStore(t, t.TempDir())
-	at(t, st, "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404")
+	at(t, st, "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 02:00 198.51.100.7 GET www.example.com/phpmyadmin/ 404", "0 02:00 198.51.100.7 GET www.example.com/manager/html 404")
 	for i := 1; i < 6*60; i++ {
 		at(t, st, fmt.Sprintf("0 %02d:%02d 198.51.100.7 GET www.example.com/health 200", 2+i/60, i%60))
 	}
@@ -982,8 +1077,8 @@ func TestMonitorStandsOutInAnyPeriod(t *testing.T) {
 func TestMonitorStandsOutAfterMidnight(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	probe := func(when string) {
-		for i := 0; i < 3; i++ {
-			at(t, st, when+" 198.51.100.7 GET www.example.com/wp-login.php 404")
+		for _, page := range missing {
+			at(t, st, when+" 198.51.100.7 GET www.example.com"+page+" 404")
 		}
 	}
 	probe("0 23:56")
@@ -1004,6 +1099,37 @@ func TestMonitorStandsOutAfterMidnight(t *testing.T) {
 }
 
 // A saved day is of use only if it is not refused for what was put into it.
+// What 1.9.2 saved lacks what the ban preview asks for now, so it is made anew.
+func TestDaySavedByAnOlderVersionIsReadAgain(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 10:00 203.0.113.5 PUT files.example.com/a/.env 201")
+	st.Flush()
+	day := dayOf(savedTestDay())
+	st.saveProbes(day, st.probesOf(context.Background(), day, true))
+	path := st.probesPath(day)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, _ := io.ReadAll(zr)
+	old := bytes.Replace(now, []byte(fmt.Sprintf(`"v":%d`, probesVersion)), []byte(`"v":1`), 1)
+	old = bytes.Replace(old, []byte("files.example.com"), []byte("saved.example.com"), 1) // to see which was used
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	zw.Write(old)
+	zw.Close()
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d := openStore(t, st.dir).probesOf(context.Background(), day, true); len(d.hosts) != 1 || d.hosts[0] != "files.example.com" {
+		t.Errorf("%v", d.hosts)
+	}
+}
+
 func TestSavedDayIsRead(t *testing.T) {
 	st := openStore(t, t.TempDir())
 	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/phpinfo.php 404 blacklist", "0 10:01 203.0.113.5 GET www.example.com/phpinfo.php 0 unlogged")

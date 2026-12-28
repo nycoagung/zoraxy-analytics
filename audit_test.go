@@ -59,6 +59,7 @@ func TestForwardedForIsReadFromItsEnd(t *testing.T) {
 		"a line of its own":   {"X-Forwarded-For": {"198.51.100.66", "203.0.113.9"}},
 		"long lines":          {"X-Forwarded-For": {long + "198.51.100.66", long + "198.51.100.66", "203.0.113.9"}},
 		"another spelling":    {"x-forwarded-for": {"198.51.100.66, 203.0.113.9"}},
+		"two spellings":       {"x-forwarded-for": {"198.51.100.66"}, "X-Forwarded-For": {"203.0.113.9"}},
 		"with the port":       {"X-Forwarded-For": {"198.51.100.66, 203.0.113.9:51000"}},
 		"through two proxies": {"X-Forwarded-For": {"198.51.100.66, 203.0.113.9, 10.0.0.7"}},
 	} {

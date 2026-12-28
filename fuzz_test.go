@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -74,7 +75,10 @@ func FuzzDecodeSniff(f *testing.F) {
 	f.Add([]byte(`{"method":"get","header":{"user-agent":["x","y"]},"remote_addr":"[2001:db8::1]:443","host":"[::1]:8080","request_uri":"http://x/ y"}`))
 	f.Add([]byte(`{"header":{"X-Forwarded-For":[]},"remote_addr":"�","client_ip":" 198.51.100.1 "}`))
 	f.Add([]byte(`{`))
+	f.Add(sniffJSON("172.68.1.10:5", "172.68.1.10", "a.example", "/%252e%252e/.env?q=${jndi:x}", map[string]string{"Cf-Connecting-Ip": "::ffff:203.0.113.9", "Cf-Ray": "8a1b-SYD", "Sec-Fetch-Dest": "document"}))
 	p, st := newFuzzPipe(f)
+	p.bans = NewBans(Config{AutoBan: true, BanProbes: 1, BanMinutes: 1, BanHours: 1, DataDir: f.TempDir()}, p.geo, p.trusted)
+	p.bans.Open("3.3.6")
 	f.Fuzz(func(t *testing.T, body []byte) {
 		s, err := decodeSniff(body)
 		if err != nil {
@@ -94,6 +98,25 @@ func FuzzDecodeSniff(f *testing.F) {
 			}
 			if !utf8.ValidString(v.s) {
 				t.Fatalf("%s is not UTF-8: %q", name, v.s)
+			}
+		}
+		// a ban is of a visitor's address, can be read again, and be lifted
+		if p.Refuses(s) {
+			l := p.bans.List()
+			if len(l.Bans) != 1 || len(l.Bans[0].Why) != 1 || !utf8.ValidString(l.Bans[0].Why[0].Path) {
+				t.Fatalf("%+v", l)
+			}
+			ip := l.Bans[0].IP
+			if a, err := netip.ParseAddr(ip); err != nil || neverBanned(a) || inPrefixes(p.cf, ip) || s.byPage {
+				t.Fatalf("%s is banned", ip)
+			}
+			p.bans.Save(true)
+			again := NewBans(p.bans.cfg, p.geo, p.trusted)
+			if again.Open("3.3.6"); !reflect.DeepEqual(again.List(), p.bans.List()) {
+				t.Fatalf("saved %+v, read %+v", p.bans.List(), again.List())
+			}
+			if !p.bans.Lift(ip) || p.bans.List().N != 0 {
+				t.Fatalf("the ban of %q cannot be lifted", ip)
 			}
 		}
 		// the whole way to a stored event, as a request with no log line
@@ -230,7 +253,7 @@ func FuzzSavedProbes(f *testing.F) {
 			return
 		}
 		d := sv.day(dayStart("20200101"))
-		v := newProbeView(probeQuery{from: d.start, to: d.start + dayMs, limit: 1, window: 1, ban: hourMs}, map[string]*hostAnswers{})
+		v := newProbeView(probeQuery{from: d.start, to: d.start + dayMs, banRule: banRule{1, 1, hourMs}}, map[string]*hostAnswers{})
 		v.addDay(d.snapshot(), d.start)
 		if r := v.result(); r.Probes > len(sv.Items)/probeItemLen {
 			t.Fatalf("%d probes of %d entries", r.Probes, len(sv.Items)/probeItemLen)

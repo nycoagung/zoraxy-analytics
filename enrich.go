@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"hash/maphash"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -57,16 +58,11 @@ func parsePrefixes(list []string) []netip.Prefix {
 
 func inPrefixes(list []netip.Prefix, ip string) bool {
 	a, err := netip.ParseAddr(ip)
-	if err != nil {
-		return false
-	}
-	a = a.Unmap()
-	for _, p := range list {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
+	return err == nil && containsAddr(list, a.Unmap())
+}
+
+func containsAddr(list []netip.Prefix, a netip.Addr) bool {
+	return slices.ContainsFunc(list, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
 // sniffPayload is what Zoraxy posts to the dynamic capture sniff endpoint.
@@ -95,18 +91,30 @@ type sniffed struct {
 	hport                                 int
 	referer, lang, cfIP, cfCC, cfRay, xff string
 	xfProto, cfVisitor                    string
+	byPage                                bool   // a web page made the browser ask, not the person at it
+	byWorker                              bool   // sent by a Cloudflare Worker
+	signsIn                               bool   // with a password or key in a header; which one is not kept
+	realIP                                string // of the headers that proxies write; only a doubt about the visitor, see forOthers
+	forwarded                             bool   // there is another such header
 }
 
-// hdr returns one header value, cut to n bytes. name is in canonical form,
-// which is what Zoraxy sends; the slow search covers anything else.
+// spellNames covers header names in lower case, should they ever come. Zoraxy
+// sends them in canonical form, since Go's server brings them into it.
+func spellNames(h map[string][]string) {
+	for k, v := range h {
+		if k == "" || k[0] < 'a' || k[0] > 'z' {
+			continue
+		}
+		if name := http.CanonicalHeaderKey(k); len(h[name]) == 0 {
+			h[name] = v
+		}
+	}
+}
+
+// hdr returns one header value, cut to n bytes. name is in canonical form.
 func hdr(h map[string][]string, name string, n int) string {
 	if v := h[name]; len(v) > 0 {
 		return clip(v[0], n)
-	}
-	for k, v := range h {
-		if strings.EqualFold(k, name) && len(v) > 0 {
-			return clip(v[0], n)
-		}
 	}
 	return ""
 }
@@ -135,17 +143,7 @@ func lastHops(xff string) string {
 // own, and of the whole the end. The start is the visitor's to write, as long
 // as they like, so nothing may be cut there before the end is taken.
 func forwardedFor(h map[string][]string) string {
-	const name = "X-Forwarded-For"
-	v := h[name]
-	if len(v) == 0 {
-		for k, w := range h {
-			if strings.EqualFold(k, name) {
-				v = w
-				break
-			}
-		}
-	}
-	out := ""
+	v, out := h["X-Forwarded-For"], ""
 	for i := len(v) - 1; i >= 0 && len(out) <= maxHops; i-- {
 		line := v[i]
 		if len(line) > maxHops+1 {
@@ -168,6 +166,7 @@ func decodeSniff(body []byte) (*sniffed, error) {
 	if err := json.Unmarshal(body, &p); err != nil {
 		return nil, err
 	}
+	spellNames(p.Header)
 	s := &sniffed{at: time.Now(), sum: maphash.Bytes(sumSeed, body), method: strings.ToUpper(clip(p.Method, maxMethod)),
 		proto: clip(p.Proto, 12), ua: hdr(p.Header, "User-Agent", maxField)}
 	s.path, s.query = splitURI(p.RequestURI) // cut exactly as a log line's URI is, so the two can be joined
@@ -190,6 +189,12 @@ func decodeSniff(body []byte) (*sniffed, error) {
 	s.xff = forwardedFor(p.Header)
 	s.xfProto = hdr(p.Header, "X-Forwarded-Proto", 16)
 	s.cfVisitor = hdr(p.Header, "Cf-Visitor", 64)
+	site, dest := hdr(p.Header, "Sec-Fetch-Site", 16), hdr(p.Header, "Sec-Fetch-Dest", 16) // "none": the address was typed, or is a bookmark
+	s.byPage = site != "" && site != "none" || dest != "" && dest != "document"
+	s.byWorker = hdr(p.Header, "Cf-Worker", 16) != ""
+	s.signsIn = hdr(p.Header, "Authorization", 16) != ""
+	s.realIP = hdr(p.Header, "X-Real-Ip", 64)
+	s.forwarded = hdr(p.Header, "Forwarded", 16) != ""
 	return s, nil
 }
 
@@ -204,6 +209,7 @@ type Pipeline struct {
 	ignIP   []netip.Prefix
 	ownIP   []netip.Prefix
 	ignHost map[string]bool
+	bans    *Bans
 
 	mu        sync.Mutex
 	pending   map[string][]*sniffed
@@ -268,12 +274,9 @@ func NewPipeline(cfg Config, geo *GeoDB, city *CityDB, st *Store) *Pipeline {
 		tp = cloudflareRanges
 	}
 	p := &Pipeline{cfg: cfg, geo: geo, city: city, store: st, trusted: parsePrefixes(tp), cf: parsePrefixes(cloudflareRanges),
-		ignIP: parsePrefixes(cfg.IgnoreIPs), ownIP: parsePrefixes(cfg.OwnIPs), ignHost: map[string]bool{}, pending: map[string][]*sniffed{},
+		ignIP: parsePrefixes(cfg.IgnoreIPs), ownIP: parsePrefixes(cfg.OwnIPs), ignHost: hostSet(cfg.IgnoreHosts), pending: map[string][]*sniffed{},
 		hostLogAt: map[string]int64{}, halves: map[string][]half{}}
-	for _, h := range cfg.IgnoreHosts {
-		// as splitHostPort writes a request's host: lower case, an address without its brackets
-		p.ignHost[strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")] = true
-	}
+	p.bans = NewBans(cfg, geo, p.trusted)
 	return p
 }
 
@@ -603,6 +606,9 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 		p.mu.Unlock()
 		return
 	}
+	if s != nil {
+		p.answered(e, s)
+	}
 	if !strings.HasPrefix(e.Via, "proxy (") {
 		// e.CC holds Cloudflare's opinion here, when the request came through
 		// Cloudflare. The plugin's own database decides, so that one address has
@@ -641,11 +647,8 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 	p.store.Add(e)
 }
 
-func (p *Pipeline) applySniff(e *Event, s *sniffed) {
-	e.Proto, e.SPort = s.proto, s.sport
-	if e.UA == "" {
-		e.UA = s.ua
-	}
+// client names the visitor of a request and how they came.
+func (p *Pipeline) client(s *sniffed) (ip, via string) {
 	// The client is worked out here, from the address that connected and the
 	// plugin's own list of trusted proxies. Zoraxy's opinion (s.zip) is not
 	// used: with its "trust proxy headers" option it takes the first of
@@ -653,22 +656,20 @@ func (p *Pipeline) applySniff(e *Event, s *sniffed) {
 	// passes on untouched. A forwarding header is believed only when the
 	// connection itself came from a trusted proxy, and only the header that
 	// proxy is known to set.
-	ip := s.peer
-	if ip == "" {
+	if ip = s.peer; ip == "" {
 		ip = s.zip
 	}
-	peerTrusted := inPrefixes(p.trusted, s.peer)
-	peerCF := peerTrusted && s.cfRay != "" && inPrefixes(p.cf, s.peer)
+	peerTrusted, peerCF := p.peer(s)
 	switch {
 	case peerCF:
-		e.Via = "cloudflare"
+		via = "cloudflare"
 	case peerTrusted:
-		e.Via = "proxy"
+		via = "proxy"
 	case s.zip != "" && s.zip != ip:
 		// Zoraxy trusts this proxy and the plugin was not told to.
-		e.Via = viaUntrusted
+		via = viaUntrusted
 	default:
-		e.Via = "direct"
+		via = "direct"
 	}
 	if peerTrusted {
 		if a, err := netip.ParseAddr(strings.TrimSpace(s.cfIP)); err == nil && peerCF {
@@ -678,13 +679,29 @@ func (p *Pipeline) applySniff(e *Event, s *sniffed) {
 		} else {
 			// The proxy did not say who the visitor is, or not readably. Its
 			// own address is all there is, as for a line seen only in the log.
-			e.Via = viaHidden
+			via = viaHidden
 		}
 	}
-	if ip != s.peer {
+	return ip, via
+}
+
+// peer says whether the connection came from a trusted proxy, and whether that
+// was Cloudflare.
+func (p *Pipeline) peer(s *sniffed) (trusted, cloudflare bool) {
+	trusted = inPrefixes(p.trusted, s.peer)
+	return trusted, trusted && s.cfRay != "" && inPrefixes(p.cf, s.peer)
+}
+
+func (p *Pipeline) applySniff(e *Event, s *sniffed) {
+	e.Proto, e.SPort = s.proto, s.sport
+	if e.UA == "" {
+		e.UA = s.ua
+	}
+	e.IP, e.Via = p.client(s)
+	if e.IP != s.peer {
 		e.Peer = s.peer
 	}
-	e.IP = ip
+	peerTrusted, peerCF := p.peer(s)
 	if peerCF {
 		cc := strings.ToUpper(strings.TrimSpace(s.cfCC))
 		if len(cc) == 2 && cc != "XX" && cc != "T1" && cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' {

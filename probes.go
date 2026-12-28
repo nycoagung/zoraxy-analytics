@@ -10,8 +10,9 @@ import (
 
 // Probes: requests that look for a weakness. A probe is known by what it asks
 // for, never by the answer alone: programs that sync files or poll a home
-// server collect thousands of harmless 4xx answers a day. The list below only
-// labels requests for the "Suspicious" view. Nothing is blocked by it.
+// server collect thousands of harmless 4xx answers a day. The list below
+// labels requests for the "Suspicious" view and tells the ban (ban.go) which
+// ones count.
 //
 // The list is part of the program and changes only with a release; nothing is
 // downloaded. When it changes, stored days are counted again with the new list
@@ -163,7 +164,7 @@ var probeRules = []probeRule{
 // Files of a person, as a sync program or a code hosting site names them. They
 // may be called anything, so only code and climbing paths are looked for here.
 var keptFiles = []string{"/remote.php/", "/public.php/", "/dav/", "/webdav/", "/seafhttp/", "/api/contents/", "/api/resources/",
-	"/api/raw/", "/api/tus/", "/api/v1/repos/", "/src/branch/", "/src/commit/", "/src/tag/", "/raw/branch/", "/raw/commit/", "/raw/tag/",
+	"/api/raw/", "/api/tus/", "/api/v1/repos/", "/api/v4/projects/", "/src/branch/", "/src/commit/", "/src/tag/", "/raw/branch/", "/raw/commit/", "/raw/tag/",
 	"/commits/branch/", "/blame/branch/", "/blame/commit/", "/media/branch/", "/media/commit/", "/_edit/", "/blob/", "/tree/", "/-/"}
 
 // kept reports whether a path is that of such a file.
@@ -305,7 +306,7 @@ func probeOf(e *Event) (r *probeRule, inPath bool) {
 	}
 	switch r.when {
 	case notFound:
-		if e.Status != 404 && e.Status != 410 {
+		if !gone(uint16(e.Status)) && !e.Banned() { // refused before the site could answer
 			return nil, false
 		}
 	case foreign:

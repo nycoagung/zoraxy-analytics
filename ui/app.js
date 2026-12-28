@@ -130,11 +130,11 @@ function init() {
   const away = () => document.hidden || window.innerWidth === 0;
   // back on the page: show the present at once, not at the next tick
   const back = () => {
-    loadStatus();
+    loadStatus(); loadBans();
     if (!isOver()) { refresh(); loadFeed(); }
   };
   document.addEventListener('visibilitychange', () => { if (!away()) back(); });
-  refresh(); loadFeed(); loadStatus(); loadWorld();
+  refresh(); loadFeed(); loadStatus(); loadBans(); loadWorld();
   setInterval(() => { if (isLive() && !away()) loadFeed(); }, FEED_EVERY);
   let ticks = 0, wasAway = false;
   setInterval(() => {
@@ -149,5 +149,6 @@ function init() {
     else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // the others: twice a minute
   }, SUMMARY_EVERY);
   setInterval(() => { if (!away()) loadStatus(); }, STATUS_EVERY);
+  setInterval(() => { if (!away()) loadBans(); }, BANS_EVERY);
 }
 init();

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,6 +26,11 @@ type Config struct {
 	IgnoreIPs         []string `json:"ignore_ips"`         // addresses / CIDRs never recorded
 	OwnIPs            []string `json:"own_ips"`            // addresses / CIDRs of the owner: never counted as suspicious
 	CityUpdate        bool     `json:"city_update"`        // download the city database and check weekly for a newer one; default true
+	AutoBan           bool     `json:"auto_ban"`           // refuse addresses that send probes; default true
+	BanProbes         int      `json:"ban_probes"`         // this many different ones; default 3
+	BanMinutes        int      `json:"ban_minutes"`        // within so many minutes; default 10
+	BanHours          int      `json:"ban_hours"`          // for so many hours; default 24
+	BanSkipHosts      []string `json:"ban_skip_hosts"`     // sites where nobody is refused
 
 	// Err is set when config.json is there but cannot be used. Nothing is
 	// recorded then: the file may hold privacy settings (mask_ips,
@@ -39,6 +45,7 @@ func loadConfig(dir string) Config {
 		LogDir: filepath.Join(dir, "..", "..", "log"), LogPrefix: "zr",
 		DataDir: filepath.Join(dir, "data"), RetentionDays: 90,
 		StoreQuery: true, Backfill: true, CityUpdate: true,
+		AutoBan: true, BanProbes: banN.usual, BanMinutes: banMin.usual, BanHours: banH.usual,
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	switch {
@@ -54,7 +61,10 @@ func loadConfig(dir string) Config {
 				c.Err = badAddress("own_ips", c.OwnIPs)
 			}
 			if c.Err == "" {
-				c.Err = badHost("ignore_hosts", c.IgnoreHosts)
+				c.Err = cmp.Or(badHost("ignore_hosts", c.IgnoreHosts), badHost("ban_skip_hosts", c.BanSkipHosts))
+			}
+			if c.Err == "" {
+				c.Err = cmp.Or(banN.bad("ban_probes", c.BanProbes), banMin.bad("ban_minutes", c.BanMinutes), banH.bad("ban_hours", c.BanHours))
 			}
 			strict := json.NewDecoder(bytes.NewReader(b))
 			strict.DisallowUnknownFields()
@@ -66,6 +76,7 @@ func loadConfig(dir string) Config {
 		c.Err = err.Error()
 	}
 	if c.Err != "" {
+		c.BanProbes, c.BanMinutes, c.BanHours = banN.usual, banMin.usual, banH.usual // for the preview
 		logf("config.json cannot be used (%s): nothing is recorded until it is fixed", c.Err)
 	} else if c.Warn != "" {
 		logf("config.json: %s, ignored", c.Warn)
@@ -83,6 +94,20 @@ func loadConfig(dir string) Config {
 		c.DataDir = filepath.Join(dir, c.DataDir)
 	}
 	return c
+}
+
+func (c *Config) banRule() banRule {
+	return banRule{limit: c.BanProbes, window: int64(c.BanMinutes) * 60000, ban: int64(c.BanHours) * hourMs}
+}
+
+// hostSet holds the names of a host list as splitHostPort writes a request's
+// host: lower case, an address without its brackets.
+func hostSet(list []string) map[string]bool {
+	set := make(map[string]bool, len(list))
+	for _, h := range list {
+		set[strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")] = true
+	}
+	return set
 }
 
 // badHost names the first entry of a host list that can never be a request's

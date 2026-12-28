@@ -518,6 +518,7 @@ func testApp(t *testing.T) (*App, *Store) {
 	p, st := newTestPipe(t)
 	t.Cleanup(st.Close)
 	return &App{pipe: p, store: st, started: time.Now(), geo: &GeoDB{}, city: NewCityDB(t.TempDir()), port: 18765,
+		cfg:  Config{BanProbes: banN.usual, BanMinutes: banMin.usual, BanHours: banH.usual},
 		tail: NewTailer(Config{LogDir: t.TempDir(), DataDir: t.TempDir(), LogPrefix: "zr"}, p.OnLogLine)}, st
 }
 

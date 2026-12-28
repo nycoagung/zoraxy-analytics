@@ -25,6 +25,7 @@ const SRC_TEXT = { log: 'Access log only', both: 'Access log + headers', sniff: 
 
 const MAP_CITIES = 200;    // city dots drawn; the server sends this many
 const OTHER = '(other)';   // the server's row for values past its limit
+const BANNED = 'plugin-deny:local.zoraxy.trafficanalytics:banned'; // Zoraxy's log about a request this plugin refused
 const CARD_ROWS = 10;      // rows in a card
 const EXPAND_ROWS = 200;   // rows of a card that was opened; the server sends this many
 const MAX_KEY = 160;       // bytes of a value the server counts and filters by; of a longer one, its start
@@ -33,7 +34,7 @@ const HISTORY_ROWS = 300;  // rows in the list of a Day, Week or Month
 const MAX_SHIFT = 400;     // periods the server lets one page back
 const MAX_DAYS = 31;       // the longest date range the server takes
 const PULSE_MAX_AGE = 8000; // ms: older requests get no ring on the map
-const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000; // ms
+const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000, BANS_EVERY = 10000; // ms
 const SLOW_TICKS = 6;      // summary ticks between refreshes of Day, Week and Month
 const HOUR_MS = 3600000, DAY_MS = 24 * HOUR_MS;
 const framed = window.self !== window.top;
@@ -118,6 +119,7 @@ function label(dim, k) {
     case 'status': return Object.hasOwn(STATUS_TEXT, k) ? k + ' ' + STATUS_TEXT[k] : k;
     case 'dev': case 'via': return k.charAt(0).toUpperCase() + k.slice(1);
     case 'outcome': return OUTCOMES[OUTCOME_KEYS.indexOf(k)] || k;
+    case 'class': return k === BANNED ? 'banned by this plugin' : k;
     case 'src': return Object.hasOwn(SRC_TEXT, k) ? SRC_TEXT[k] : k;
     default: return k;
   }

@@ -55,6 +55,9 @@ func (e *Event) Blocked() bool {
 	return blockedClasses[c]
 }
 
+// Banned reports whether this plugin refused the request (see ban.go).
+func (e *Event) Banned() bool { return e.Class == bannedClass }
+
 // outcome index: 0 served, 1 client error, 2 server error, 3 blocked
 func (e *Event) Outcome() int {
 	switch {

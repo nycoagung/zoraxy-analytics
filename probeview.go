@@ -34,11 +34,12 @@ const (
 )
 
 type probeQuery struct {
-	from, to    int64
-	f           *Filter
-	own         []string // own_ips, as written in config.json
-	limit       int      // a ban begins at this many probes
-	window, ban int64    // within this time, and lasts this long (at most probeMemory)
+	from, to int64
+	f        *Filter
+	own      []string // own_ips, as written in config.json
+	banRule
+	skip map[string]bool // sites without the ban
+	safe []netip.Prefix  // addresses that are never banned
 }
 
 type probeAddr struct {
@@ -98,7 +99,7 @@ type banned struct {
 type banPreview struct {
 	Addresses int      `json:"addresses"`
 	Stopped   int      `json:"stopped"`
-	Of        int      `json:"of"`      // probes of known visitors that Zoraxy let through
+	Of        int      `json:"of"`      // probes that the ban counts, of known visitors
 	Lost      int      `json:"lost"`    // ordinary requests that had been answered
 	Refused   int      `json:"refused"` // ordinary requests that got an error anyway
 	Blocked   int      `json:"blocked"` // requests a rule of Zoraxy had refused already
@@ -226,7 +227,8 @@ type visitor struct {
 	all      int             // its probes, also those before the period
 	site     string          // the first site it tried
 	sites    map[string]bool // all of them, once there is a second
-	recent   []int64         // its last probes, for the ban
+	safe     bool            // no address that is ever banned
+	recent   banCount        // its last probes, for the ban
 	until    int64           // banned until
 	wasIn    bool            // a ban was on during the period
 	lost     int             // ordinary answers a ban would have cost it, also those before the period
@@ -375,6 +377,9 @@ func (v *probeView) visitor(ip, cc string, marked bool) *visitor {
 			return nil
 		}
 		u = &visitor{probeAddr: probeAddr{IP: ip}, own: v.ownPlace(ip, marked)}
+		if p, ok := parsePrefix(ip); ok {
+			u.safe = neverBanned(p.Addr()) || containsAddr(v.q.safe, p.Addr())
+		}
 		v.who[key] = u
 	}
 	if cc != "" {
@@ -386,9 +391,8 @@ func (v *probeView) visitor(ip, cc string, marked bool) *visitor {
 // add goes through one request. u is nil when the visitor is not known.
 func (v *probeView) add(d *probeDay, it probeItem, t int64, u *visitor) {
 	shown := t >= v.q.from
-	stopped := false
-	if u != nil && u.own == 0 {
-		stopped = v.ban(it, t, u, shown)
+	if u != nil && u.own == 0 && !v.q.skip[d.hosts[it.Host]] && it.Flags&probeUnasked == 0 {
+		v.ban(d, it, t, u, shown)
 	}
 	if it.Rule == 0 || !shown {
 		return
@@ -414,24 +418,25 @@ func (v *probeView) add(d *probeDay, it probeItem, t int64, u *visitor) {
 		if answered(it.Status) {
 			u.Answered++
 		}
-		if it.Flags&probeBlocked == 0 {
-			v.res.Ban.Of++
-		}
-		if stopped {
-			v.res.Ban.Stopped++
-		}
 	}
 	v.addAnswer(d, it, t, u, r)
 }
 
-// ban moves the preview on by one request and reports whether a ban would
-// have stopped it.
-func (v *probeView) ban(it probeItem, t int64, u *visitor, shown bool) bool {
-	if it.Rule > 0 {
+// ban moves the preview on by one request. One that the ban now on refused is
+// taken as if it had got through: the preview is about another ban in its
+// place.
+func (v *probeView) ban(d *probeDay, it probeItem, t int64, u *visitor, shown bool) {
+	blocked := it.Flags&probeBlocked != 0
+	var r *probeRule // nil: an ordinary request, as far as a ban goes
+	if it.Rule > 0 && it.Flags&probeDoubt == 0 && countsForBan(&probeRules[it.Rule-1]) {
+		r = &probeRules[it.Rule-1]
 		u.all++
+		if shown && !blocked {
+			v.res.Ban.Of++
+		}
 	}
 	if t < u.until {
-		lost := it.Rule == 0 && it.Status < 400 && it.Flags&probeBlocked == 0
+		lost := r == nil && (it.Status < 400 && !blocked || it.Flags&probeBanned != 0)
 		if lost {
 			u.lost++
 			u.lostNow = u.lostNow || shown
@@ -441,37 +446,39 @@ func (v *probeView) ban(it probeItem, t int64, u *visitor, shown bool) bool {
 			}
 		}
 		if !shown {
-			return true
+			return
 		}
 		if !u.wasIn {
 			u.wasIn = true
 			v.res.Ban.Addresses++
 		}
 		switch {
-		case it.Flags&probeBlocked != 0:
+		case blocked:
 			v.res.Ban.Blocked++
-			return false
 		case lost:
 			v.res.Ban.Lost++
-		case it.Rule == 0:
+		case r == nil:
 			v.res.Ban.Refused++
+		default:
+			v.res.Ban.Stopped++
 		}
-		return true
+		return
 	}
-	if it.Rule == 0 {
-		return false
+	// Zoraxy does not ask about what it refuses itself.
+	if r == nil || u.safe || blocked || !u.recent.add(probeMark{t: t, what: probeWhat(d.hosts[it.Host], d.paths[it.Path], r)}, v.q.banRule) {
+		return
 	}
-	for len(u.recent) > 0 && t-u.recent[0] > v.q.window {
-		u.recent = u.recent[1:]
+	u.until, u.recent = t+v.q.ban, nil
+	if !shown {
+		return
 	}
-	if u.recent = append(u.recent, t); len(u.recent) >= v.q.limit {
-		u.until, u.recent = t+v.q.ban, u.recent[:0]
-		if shown && !u.wasIn {
-			u.wasIn = true
-			v.res.Ban.Addresses++
-		}
+	if !u.wasIn {
+		u.wasIn = true
+		v.res.Ban.Addresses++
 	}
-	return false
+	if r.when == always { // it is refused itself, unless the answer was what made it a probe
+		v.res.Ban.Stopped++
+	}
 }
 
 // tried notes a site. Most addresses try one, and need no map.

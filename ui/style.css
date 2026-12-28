@@ -197,4 +197,11 @@ td.wrap { white-space: normal; max-width: none; min-width: 180px; }
 .ban { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-bottom: 12px; }
 .ban input { width: 64px; border: 1px solid var(--line); background: var(--surface); color: var(--text);
   border-radius: 6px; padding: 5px 8px; font: inherit; }
+#pUnban { margin: 10px 0 0; }
+#pUnban input { width: 260px; max-width: 100%; }
+#pBanScroll { max-height: 380px; overflow: auto; }
+#pBanList td.wrap { overflow-wrap: anywhere; } /* a long path must not push the button out of sight */
+#pBansSaid:not(:empty) { margin: 6px 0 10px; }
+#pBansSaid:empty { margin: 0; }
+.mark { color: var(--crit); font-size: 12px; white-space: normal; }
 #pOrdinaryPart { margin-top: 14px; }

@@ -251,7 +251,7 @@ func TestUserAgentClaims(t *testing.T) {
 // changed: set probeDate to that day, write it in the changelog, and then
 // put the new sum here.
 func TestPatternListHasItsDate(t *testing.T) {
-	const date, sum = "2026-12-28", "7a7d0d12a6436825"
+	const date, sum = "2026-12-28", "f2dba6a1c9ada933"
 	if probeDate != date || probeTableSum() != sum {
 		t.Errorf("the list of %s has the sum %s, this test knows %s of %s", probeDate, probeTableSum(), sum, date)
 	}

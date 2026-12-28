@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.0.0
+
+- **This version refuses requests, and does so without being asked.** Until now
+  the plugin only watched. An address that sends 3 different probes within 10
+  minutes is now refused (403) for 24 hours, on every site whose tag has this
+  plugin. Before you update, put your own addresses in `own_ips`. To keep the
+  plugin as it was, set `"auto_ban": false` in `config.json`. It needs Zoraxy
+  3.3.6; on an older one nothing is refused.
+- Never banned: `own_ips`, `ignore_ips`, private networks, trusted proxies and
+  Cloudflare. Errors never count, nor does what a web page made a browser ask
+  for, a program that signs in or stores files, or a proxy that is not in the
+  list. **If another server forwards its ports to Zoraxy, put it in `own_ips`
+  first**, or the first scanner gets everybody behind it refused. The
+  README has the details and the limits under "Automatic ban".
+- Suspicious: new list of the addresses banned now, with what led to it and a
+  button that lifts the ban. Addresses that are likely a person or a monitor
+  stand first.
+- New settings `auto_ban`, `ban_probes`, `ban_minutes`, `ban_hours` and
+  `ban_skip_hosts` (sites without the ban). A number outside its limits makes
+  `config.json` unusable.
+- Suspicious: "What a ban would have done" counts as the ban does, as far as
+  the stored requests tell. It takes different probes; before, one page loaded
+  three times was enough. The probe that completes a ban counts as stopped.
+  Private addresses and proxies are never banned. WordPress's batch calls and
+  list of users, requests that store files and sites without the tag do not
+  count. Its numbers start from those in `config.json`.
+- Suspicious: files that GitLab's own interface for programs hands out
+  (`/api/v4/projects/`) are no probes.
+- After the update each stored day is read once more, the first time the
+  Suspicious view needs it.
+- New file `data/bans.json`. Delete it if you go back to an older version.
+
 ## 1.9.2
 
 - Suspicious: "Look at these first" asks for 30 lost ordinary requests for

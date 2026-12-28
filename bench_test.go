@@ -335,7 +335,7 @@ func BenchmarkMonthOfProbes(b *testing.B) {
 			st.Add(e)
 		}
 	}
-	q := probeQuery{from: start, to: start + 31*dayMs, limit: 3, window: hourMs, ban: 24 * hourMs}
+	q := probeQuery{from: start, to: start + 31*dayMs, banRule: banRule{3, hourMs, 24 * hourMs}}
 	st.Probes(context.Background(), q) // brings the days into memory
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

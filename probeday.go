@@ -36,7 +36,7 @@ type probeItem struct {
 	Host   uint16
 	Status uint16
 	Rule   uint8 // its place in probeRules, counted from 1; 0 is an ordinary request
-	Flags  uint8
+	Flags  uint16
 }
 
 const (
@@ -46,6 +46,9 @@ const (
 	probeUnlogged             // no access log line: the answer is not known
 	probeHidden               // a proxy did not say who the visitor is
 	probePHP                  // the path is one that a web server hands to PHP
+	probeBanned               // refused by this plugin, so nobody knows what the site would have answered
+	probeUnasked              // let through, and only the log tells: Zoraxy does not ask the plugin about this site
+	probeDoubt                // for the ban an ordinary request, see sniffed.doubtful; only the method is known here
 	probeFlagsEnd
 )
 
@@ -194,9 +197,10 @@ func (d *probeDay) add(e *Event) {
 	it.Host = uint16(host)
 	for _, f := range []struct {
 		on   bool
-		flag uint8
-	}{{inPath, probeInPath}, {e.Method == http.MethodGet || e.Method == http.MethodHead, probePlain}, {e.Blocked(), probeBlocked},
-		{unlogged, probeUnlogged}, {hidden, probeHidden}, {r != nil && toPHP(e.Path), probePHP}} {
+		flag uint16
+	}{{inPath, probeInPath}, {e.Method == http.MethodGet || e.Method == http.MethodHead, probePlain}, {e.Blocked() && !e.Banned(), probeBlocked}, {e.Banned(), probeBanned},
+		{unlogged, probeUnlogged}, {hidden, probeHidden}, {r != nil && toPHP(e.Path), probePHP},
+		{e.Src != "both" && e.Src != "sniff" && !e.Blocked(), probeUnasked}, {(&sniffed{method: e.Method}).doubtful(e.IP, ""), probeDoubt}} {
 		if f.on {
 			it.Flags |= f.flag
 		}
@@ -225,7 +229,7 @@ func (d *probeDay) senders() map[string]int64 {
 
 // ---------- the saved file ----------
 
-const probesVersion = 1
+const probesVersion = 2
 
 // The first three fields come first in the file, where savedProbesFit reads
 // them without the rest.
@@ -295,7 +299,7 @@ func (sv *savedProbes) day(start int64) *probeDay {
 	d.last, d.restOf = make([]int64, len(d.ips)), make([]int, len(d.ips))
 	d.items = make([]probeItem, 0, len(sv.Items)/probeItemLen)
 	for v := sv.Items; len(v) > 0; v = v[probeItemLen:] {
-		it := probeItem{T: v[0], IP: v[1], Path: v[2], Host: uint16(v[3]), Status: uint16(v[4]), Rule: uint8(v[5]), Flags: uint8(v[6])}
+		it := probeItem{T: v[0], IP: v[1], Path: v[2], Host: uint16(v[3]), Status: uint16(v[4]), Rule: uint8(v[5]), Flags: uint16(v[6])}
 		d.items = append(d.items, it)
 		if it.Rule == 0 {
 			d.rest++

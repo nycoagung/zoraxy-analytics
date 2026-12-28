@@ -1,15 +1,20 @@
 'use strict';
-// The Suspicious view: who sent probes, whether one got an answer, and what a ban would have done. It only
-// shows what is stored. Part of the dashboard: the files are loaded in the order
+// The Suspicious view: who is banned, who sent probes, whether one got an answer, and what another ban would have
+// done. Part of the dashboard: the files are loaded in the order
 // core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
 const KINDS = {
   secret: 'secret files', wp: 'WordPress', inject: 'code injection', trick: 'path tricks',
   admin: 'control pages', door: 'back doors', tool: 'scanner tools',
 };
-// The ban of the preview: probes, within minutes, for hours. The server takes no more than BAN_MAX.
-const BAN_USUAL = [3, 10, 24];
+// A ban: probes, within minutes, for hours. The server takes no more than BAN_MAX.
+let banRule = null; // the one of config.json, once the server has told it
 const BAN_MAX = [20, 60, 24];
 const BAN_FIELDS = ['banN', 'banMin', 'banH'];
+const BAN_OFF = {
+  config: '"auto_ban" is false in config.json, so nobody is refused.',
+  error: 'config.json cannot be read, so nobody is refused until it is fixed.',
+  zoraxy: 'Zoraxy lets a plugin refuse requests since version 3.3.6. This one is older, so nobody is refused.',
+};
 const WAIT_MS = 400; // figures of the view before stay this long
 const WHY = {
   differs: 'The site says "not found" to other probes',
@@ -19,13 +24,14 @@ const WHY = {
 const count = (n, one, many) => nf.format(n) + ' ' + (n === 1 ? one : many || one + 's');
 const kindsText = (kinds) => Object.entries(kinds).sort((a, b) => b[1] - a[1])
   .map(([k, n]) => (Object.hasOwn(KINDS, k) ? KINDS[k] : k) + ' ' + nf.format(n)).join(', ');
-// banOf takes three numbers when they are a ban the server knows, and not the usual one, which needs no mention.
+// banOf takes three numbers when they are a ban the server knows, and not that of config.json, which needs no mention.
 function banOf(list) {
   const ok = list.length === 3 && list.every((n, i) => Number.isInteger(n) && n >= 1 && n <= BAN_MAX[i]);
-  return ok && list.some((n, i) => n !== BAN_USUAL[i]) ? list : null;
+  return ok && !(banRule && list.every((n, i) => n === banRule[i])) ? list : null;
 }
 function probeParams() {
-  const [n, min, h] = state.ban || BAN_USUAL;
+  if (!state.ban) return null;
+  const [n, min, h] = state.ban;
   return { ban_n: n, ban_min: min, ban_h: h };
 }
 function setView(view) {
@@ -33,6 +39,7 @@ function setView(view) {
   state.view = view;
   lastSummary = null; // the other view's: this one cannot be drawn from it
   changed();
+  loadBans();
 }
 // showRequests goes to Traffic, to the requests that a row stands for.
 function showRequests(filters) {
@@ -68,6 +75,52 @@ function fillTiles(id, tiles) {
     el('div', { class: 'tile' }, el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }), el('div', { class: 's', text: s }))));
 }
 const cutNote = (shown, all) => (shown < all ? nf.format(shown) + ' of ' + nf.format(all) + ' are shown.' : '');
+
+// ---------- who is banned now, whatever the period on show ----------
+let csrf = ''; // Zoraxy lets a POST through only with this
+async function loadBans() {
+  if (state.view !== 'suspicious') return;
+  try {
+    const d = await getJSON('api/bans');
+    csrf = d.csrf;
+    banRule = [d.rule.n, d.rule.min, d.rule.h];
+    renderProbeControls();
+    draw('bans', renderBans, d);
+  } catch (e) { /* shown by the live indicator */ }
+}
+function renderBans(d) {
+  const [n, min, h] = banRule;
+  $('pBans').hidden = false;
+  setText($('pBansTitle'), d.on ? count(d.n, 'address', 'addresses') + ' banned now' : 'The ban is off');
+  setText($('pBansRule'), d.on
+    ? 'An address that sends ' + (n === 1 ? 'one probe' : n + ' different probes within ' + count(min, 'minute')) + ' is refused for ' + count(h, 'hour') +
+      ', on every site that has this plugin on its tag. Errors never count, and the addresses in "own_ips" are never banned. ' +
+      'To switch the ban off, set "auto_ban" to false in config.json in the plugin folder and restart the plugin.'
+    : BAN_OFF[d.off]);
+  fillTable('pBanList', d.bans.length ? ['Country', 'Address', 'Since', 'Until', 'What led to it', '#Refused', 'Last page it asked for', ''] : [], d.bans, (r) => {
+    const who = goCell(r.ip, { ip: r.ip });
+    if (r.person) who.append(el('div', { class: 'mark', text: 'Keeps coming back: a person or a monitor?' }));
+    const why = cell(r.why.map((w) => w.h + w.p).join(', '), 'wrap');
+    why.title = r.why.map((w) => w.h + w.p + ': ' + w.name).join('\n');
+    return [cell(countryName(r.cc)), who, time(r.from), time(r.until), why, num(r.refused), cell(r.asked || '–'),
+      el('td', null, el('button', { class: 'btn', title: 'Let ' + r.ip + ' in again', text: 'Unban', onclick: (ev) => unban(r.ip, ev.target) }))];
+  });
+  setText($('pBansCut'), cutNote(d.bans.length, d.n));
+  $('pUnban').hidden = d.bans.length === d.n;
+}
+async function unban(ip, button) {
+  let said = 'The ban of ' + ip + ' could not be lifted: ';
+  button.disabled = true;
+  try {
+    const r = await fetch('api/unban', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify({ ip }) });
+    if (r.ok) said = ip + ' is let in again. The same probes would bring the same ban: if the address is yours, add it to "own_ips" in config.json.';
+    else said += r.status === 404 ? 'it is not banned.' : 'HTTP ' + r.status + '. Reload the page and try again.';
+  } catch (e) { said += 'the plugin cannot be reached.'; }
+  button.disabled = false;
+  setText($('pBansSaid'), said);
+  await loadBans();
+  if (document.activeElement === document.body) $('pBansTitle').focus(); // the button is gone
+}
 
 // ---------- the view ----------
 function renderAnswers(a, probes) {
@@ -108,15 +161,15 @@ function probeNotes(d) {
   const notes = [];
   if (d.capped) notes.push('There were more probes, addresses, paths or sites in a day than are kept one by one. Figures with a + are at least that many, and what did not fit is shown as ' + OTHER + '.');
   else if (d.ban.capped) notes.push('Some addresses sent more ordinary requests in a day than are kept for the ban preview. The number lost, with a +, is at least that many.');
-  if (d.hidden) notes.push(count(d.hidden, 'probe') + ' came without the address of the visitor, because a proxy in front did not name it. ' + (d.hidden === 1 ? 'It is' : 'They are') + ' counted, but not in the list of addresses or the ban preview.');
+  if (d.hidden) notes.push(count(d.hidden, 'probe') + ' came without the address of the visitor, because a proxy in front did not name it. ' + (d.hidden === 1 ? 'It is' : 'They are') + ' counted, but not in the list of addresses, and no ban comes from ' + (d.hidden === 1 ? 'it' : 'them') + '.');
   if (!d.store_query) notes.push('Query strings are not stored ("store_query" in config.json). New requests are checked before the query is dropped. Of requests recorded before version 1.9.0 only the path and the user agent can be checked.');
-  if (d.mask_ips) notes.push('Addresses are shortened before they are stored ("mask_ips" in config.json). Each row, and each ban, stands for a whole network of neighbours.');
+  if (d.mask_ips) notes.push('Addresses are shortened before they are stored ("mask_ips" in config.json). Each row, and each ban of the preview, stands for a whole network of neighbours.');
   return notes;
 }
 function renderProbes(d) {
   const more = d.capped ? '+' : '';
   $('pWait').hidden = true;
-  $('pBody').hidden = false;
+  $('pAnswers').hidden = $('pBody').hidden = false;
   renderAnswers(d.answers, d.probes);
   fillTiles('pTiles', [
     ['Suspicious addresses', nf.format(d.addresses) + more, periodName()],
@@ -146,13 +199,14 @@ function renderProbes(d) {
 function waitForProbes(gen) {
   setTimeout(() => {
     if (state.view !== 'suspicious' || gen !== state.gen || shownGen === gen) return;
-    $('pBody').hidden = true;
+    $('pAnswers').hidden = $('pBody').hidden = true;
     $('pWait').hidden = false;
   }, WAIT_MS);
 }
 // renderProbeControls writes the ban into its fields, though not into one being typed in.
 function renderProbeControls() {
-  const ban = state.ban || BAN_USUAL;
+  const ban = state.ban || banRule;
+  if (!ban) return;
   BAN_FIELDS.forEach((id, i) => { if (document.activeElement !== $(id)) $(id).value = ban[i]; });
 }
 function initProbes() {
@@ -164,5 +218,8 @@ function initProbes() {
       changed();
     });
   });
+  // not a form: Zoraxy's frame lets none be sent
+  $('pUnbanGo').addEventListener('click', () => { if ($('pUnbanIP').reportValidity()) unban($('pUnbanIP').value.trim(), $('pUnbanGo')); });
+  $('pUnbanIP').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('pUnbanGo').click(); });
   $('views').addEventListener('click', (ev) => { if (ev.target.dataset.view) setView(ev.target.dataset.view); });
 }

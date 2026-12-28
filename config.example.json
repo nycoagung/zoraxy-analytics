@@ -9,5 +9,10 @@
   "trusted_proxies": [],
   "ignore_hosts": [],
   "ignore_ips": [],
-  "own_ips": []
+  "own_ips": [],
+  "auto_ban": true,
+  "ban_probes": 3,
+  "ban_minutes": 10,
+  "ban_hours": 24,
+  "ban_skip_hosts": []
 }

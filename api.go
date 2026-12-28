@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -411,18 +412,26 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// The ban of the preview: so many probes, within so many minutes, for so many
-// hours. No longer than probeMemory, for that is how long ordinary requests
-// are kept after a probe.
+// A ban: so many probes, within so many minutes, for so many hours. No longer
+// than probeMemory, for that is how long ordinary requests are kept after a
+// probe, and the preview needs them.
 type banLimit struct{ usual, max int }
 
 var banN, banMin, banH = banLimit{3, 20}, banLimit{10, 60}, banLimit{24, int(probeMemory / hourMs)}
 
-func (l banLimit) read(s string) int {
-	if n, err := strconv.Atoi(s); err == nil && n >= 1 && n <= l.max {
+// read returns the number of a query, or without a good one that of config.json.
+func (l banLimit) read(s string, set int) int {
+	if n, err := strconv.Atoi(s); err == nil && l.bad("", n) == "" {
 		return n
 	}
-	return l.usual
+	return set
+}
+
+func (l banLimit) bad(setting string, n int) string {
+	if n >= 1 && n <= l.max {
+		return ""
+	}
+	return fmt.Sprintf("%s: %d is not between 1 and %d", setting, n, l.max)
 }
 
 func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
@@ -432,9 +441,9 @@ func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	n, minutes, hours := banN.read(q.Get("ban_n")), banMin.read(q.Get("ban_min")), banH.read(q.Get("ban_h"))
-	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: a.cfg.OwnIPs,
-		limit: n, window: int64(minutes) * 60000, ban: int64(hours) * hourMs})
+	c := a.cfg
+	c.BanProbes, c.BanMinutes, c.BanHours = banN.read(q.Get("ban_n"), c.BanProbes), banMin.read(q.Get("ban_min"), c.BanMinutes), banH.read(q.Get("ban_h"), c.BanHours)
+	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: c.OwnIPs, banRule: c.banRule(), skip: a.pipe.bans.skip, safe: a.pipe.bans.safe})
 	writeJSON(w, r, struct {
 		*probeResult
 		Range    string         `json:"range"`
@@ -449,7 +458,7 @@ func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
 		Query    bool           `json:"store_query"`
 		Mask     bool           `json:"mask_ips"`
 	}{res, name, win.from, win.to, win.bucket, now.UnixMilli(), now.UnixMilli() >= win.end+settleMs,
-		map[string]int{"n": n, "min": minutes, "h": hours}, len(probeRules), probeDate, a.cfg.StoreQuery, a.cfg.MaskIPs})
+		map[string]int{"n": c.BanProbes, "min": c.BanMinutes, "h": c.BanHours}, len(probeRules), probeDate, a.cfg.StoreQuery, a.cfg.MaskIPs})
 }
 
 func (a *App) handleLive(w http.ResponseWriter, r *http.Request) {
@@ -586,8 +595,8 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSniff receives every request of the hosts the plugin is assigned to.
-// It always answers "skip", so the plugin never handles or delays traffic
-// beyond this one local call.
+// It answers "skip", and Zoraxy goes on as if the plugin were not there, or
+// refuses the request of a banned address (see ban.go).
 //
 // Only a call shaped like Zoraxy's is recorded. A web page open in a browser
 // on the proxy host cannot make one: JSON content and the request ID header
@@ -603,6 +612,13 @@ func (a *App) handleSniff(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil {
 			a.pipe.OnSniff(s)
+			if a.pipe.Refuses(s) {
+				w.Header().Set("X-Zoraxy-Deny-Status", denyStatus)
+				w.Header().Set("X-Zoraxy-Deny-Reason", denyReason)
+				w.WriteHeader(denyCode)
+				io.WriteString(w, "DENY")
+				return
+			}
 		} else {
 			a.pipe.BadSniff() // too long, cut short or not what Zoraxy sends
 		}
@@ -625,6 +641,8 @@ func (a *App) routes() http.Handler {
 	api("live", a.handleLive)
 	api("events", a.handleEvents)
 	api("status", a.handleStatus)
+	api("bans", a.handleBans)
+	mux.Handle(uiPath+"/api/unban", a.ownHost(ownPage(secure(http.HandlerFunc(a.handleUnban)))))
 	mux.Handle(uiPath+"/api/export.csv", a.ownHost(ownPage(secure(getOnly(a.handleExport)))))
 	mux.HandleFunc(sniffPath+"/", a.handleSniff)
 	mux.HandleFunc(ingressPath+"/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })

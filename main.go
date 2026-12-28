@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	version     = "1.9.2"
+	version     = "2.0.0"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	projectURL  = "https://github.com/nycoagung/zoraxy-analytics"
 	sniffPath   = "/d_sniff"
@@ -55,7 +55,7 @@ type App struct {
 func pluginSpec() *introSpect {
 	return &introSpect{
 		ID: pluginID, Name: "Traffic Analytics", Author: "nycoagung", URL: projectURL,
-		Description:  "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more.",
+		Description:  "Realtime and historical view of every request that reaches Zoraxy: host, client IP, country, device, path, status, referrer, ports and more. Bans addresses that probe your sites for weaknesses.",
 		Type:         0,
 		VersionMajor: verPart(0), VersionMinor: verPart(1), VersionPatch: verPart(2),
 		DynamicCaptureSniff: sniffPath, DynamicCaptureIngress: ingressPath, UIPath: uiPath,
@@ -83,6 +83,7 @@ func main() {
 	app.geo.Load(dir)         // about a second; done before the backfill so old lines get a country too
 	app.city = NewCityDB(dir) // opens a database already on disk, so backfilled lines get a city too
 	app.pipe = NewPipeline(cfg, app.geo, app.city, store)
+	app.pipe.bans.Open(app.zoraxyVersion)
 	app.tail = NewTailer(cfg, app.pipe.OnLogLine)
 
 	srv := &http.Server{
@@ -120,6 +121,7 @@ func main() {
 	app.pipe.SweepHalves(time.Now(), true)
 	app.pipe.SweepUnlogged()
 	app.checkpoint()
+	app.pipe.bans.Save(true)
 	store.Close()
 }
 
@@ -156,8 +158,10 @@ func (a *App) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
+			a.pipe.bans.Save(false)
 			if now.Sub(lastSweep) > sweepEvery {
 				a.pipe.Sweep(now)
+				a.pipe.bans.sweep(now.UnixMilli())
 				lastSweep = now
 			}
 			if now.Sub(lastPrune) > time.Hour {

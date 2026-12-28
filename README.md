@@ -31,7 +31,9 @@ Hour, Day, Week or Month; the arrows then move by the same length.
 
 **Suspicious**, beside the title, shows who is looking for weaknesses in your
 sites and whether a probe got an answer; see
-[Suspicious visitors](#suspicious-visitors).
+[Suspicious visitors](#suspicious-visitors). An address that sends several such
+probes is refused for a day on every site whose tag has this plugin, unless you
+switch that off; see [Automatic ban](#automatic-ban).
 
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
@@ -51,8 +53,9 @@ and data stays in the plugin folder. The only outside request is the optional
 | Zoraxy access log (`log/zr_YYYY-M.log`) | Every request Zoraxy logs, including blocked ones | time, host, client IP, user agent, method, URI, status, rule |
 | Sniff hook (dynamic capture) | Requests to hosts whose tag has this plugin, after access rules pass | request headers: referrer, language, Cloudflare headers, protocol, ports |
 
-The plugin always answers the hook with "skip", so it never handles or changes
-traffic. The two sources are joined per request. Without the tag you still get
+The plugin answers the hook with "skip", and the request goes on as if the
+plugin were not there. The one exception is a request of a
+[banned address](#automatic-ban), which Zoraxy then refuses. The two sources are joined per request. Without the tag you still get
 everything in the first row.
 
 ## Build
@@ -120,7 +123,8 @@ the plugin after changing it. If the file is there but cannot be read (a typing
 mistake in the JSON, a wrong kind of value), the plugin records nothing and the
 page says so: the file may hold privacy settings that the defaults would undo.
 The same goes for an entry of `ignore_ips`, `trusted_proxies` or `own_ips` that
-is not an address or a CIDR. A setting it does not know is ignored, with a note on the
+is not an address or a CIDR, and for numbers of the ban outside their limits.
+While that lasts nobody is banned either. A setting it does not know is ignored, with a note on the
 page.
 
 | Key | Default | Meaning |
@@ -134,7 +138,10 @@ page.
 | `backfill` | true | Read existing log files on first start |
 | `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them, so add Cloudflare's again if you still use it. The `CF-*` headers are believed only from Cloudflare's own ranges either way. See [Client address](#client-address) |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded. A host is written as its name alone: no scheme, port or path, and no `*` |
-| `own_ips` | empty | Your own addresses or CIDRs. The Suspicious view shows them apart and never counts them as suspicious. They are recorded like all others |
+| `own_ips` | empty | Your own addresses or CIDRs. They are never banned, and the Suspicious view shows them apart and never counts them as suspicious. They are recorded like all others |
+| `auto_ban` | true | Refuse addresses that probe your sites, see [Automatic ban](#automatic-ban). `false` switches it off and lifts every ban |
+| `ban_probes`, `ban_minutes`, `ban_hours` | 3, 10, 24 | So many different probes within so many minutes bring a ban of so many hours. At most 20, 60 and 24 |
+| `ban_skip_hosts` | empty | Sites without the ban: nobody is refused there, and probes there do not count. Written like `ignore_hosts` |
 | `cloudflare_country` | false | For requests that come through Cloudflare, take the country from Cloudflare's header instead of the built-in database. Either way the header is used when the database has no answer |
 | `city_update` | true | Download the city database and check weekly for a newer one |
 
@@ -148,17 +155,19 @@ filters, and shows:
 - **Suspicious addresses**: country, first and last probe, number of probes,
   sites tried and the kinds of probe (secret files, WordPress, code
   injection, path tricks, control pages, back doors, scanner tools).
-- **What a ban would have done**: for example, 3 probes in 10 minutes = banned
-  for 24 hours. It counts the addresses banned, the probes stopped and the
-  ordinary requests lost, and names the addresses that would lose at least 30
-  for each probe they sent, in three or more different quarters of an hour,
-  counted from up to a day before the period. Those are likely people: a
-  scanner reads a whole site in one go, or keeps sending probes.
+- **Banned now**: every address that is refused at the moment, what led to it,
+  until when, and a button that lifts the ban.
+- **What a ban would have done**: other numbers to try on the stored requests,
+  before you write them into `config.json`. It counts the addresses banned,
+  the probes stopped and the ordinary requests lost, and names the addresses
+  that would lose at least 30 for each probe they sent, in three or more
+  different quarters of an hour, counted from up to a day before the period.
+  Those are likely people: a scanner reads a whole site in one go, or keeps
+  sending probes.
 - **Your own addresses** (`own_ips`), counted nowhere else in this view. The
   list as it is now is used for older days too.
 
-It only watches. Nothing is blocked, nothing is changed in Zoraxy, no request
-is made to your sites, and the hook is still answered with "skip".
+Nothing is changed in Zoraxy, and no request is made to your sites.
 
 A probe is known by what it asks for, from a list of patterns that is part of
 the plugin and changes only with a new version. Errors alone never count,
@@ -194,9 +203,14 @@ What it cannot know:
 - With `store_query` off, a request is checked before its query is dropped,
   and only the name of the pattern is stored. Of requests recorded before
   1.9.0 only the path and the user agent can be checked.
-- With `mask_ips` on, a row, and a ban, stands for a whole /24 or /48. Your own
+- With `mask_ips` on, a row stands for a whole /24 or /48, also in the preview
+  of a ban. The real ban is of single addresses. Your own
   addresses are told apart when a request is recorded, so an address added to
   `own_ips` later is not found in older days.
+- The ban preview knows less than the ban. What the request headers say is
+  mostly not stored: that a web page made the browser send it, that it signs in,
+  or that an unknown proxy or a Cloudflare Worker passed it on. The preview
+  counts such probes, so it may show more bans than there would be.
 - Several people can share one address. The ban preview cannot tell them
   apart, and "ordinary requests" also holds the harmless part of a scan, so the
   number lost is the highest it can be.
@@ -206,6 +220,114 @@ half a second for 200,000 requests; the plugin also does this by itself, one
 day a minute. With a filter or a search the requests are read from the files
 each time, so Realtime is then renewed twice a minute instead of every five
 seconds.
+
+## Automatic ban
+
+**It is on from the first start, on every site whose tag has this plugin.** To
+switch it off, set `"auto_ban": false` in `config.json` and restart the plugin.
+
+An address that sends 3 different [probes](#suspicious-visitors) within 10
+minutes is refused for 24 hours on all these sites. Zoraxy answers it with a
+plain "Forbidden" (403), and the site behind it never sees the request. The
+third probe is refused as well. The same probe counts once, however often it is
+sent.
+
+Pages such as `/wp-login.php` or `/phpmyadmin/` are ordinary on some sites.
+They count only when the site says "not found", and all pages of one kind of
+software count as one probe, on however many sites. So do paths that lead out
+of the site (`/../`), which careless programs ask for too. The plugin learns the
+answer from Zoraxy's log, about a second later, so the ban then begins a little
+after the third probe. On a host whose log is switched off they never count.
+
+It needs Zoraxy 3.3.6 or newer. An older one cannot refuse a request for a
+plugin; the page then says so, and everything else works as before.
+
+Who is never banned:
+
+- Your `own_ips`, and `ignore_ips`.
+- Addresses of private networks: devices at home, a VPN, the gateway of a
+  container network. If Zoraxy sees every visitor under such an address, nobody
+  is ever banned. A device at home that reaches your site through the internet,
+  for example by way of Cloudflare, has your public address: put that one in
+  `own_ips`, and the new one whenever it changes. With IPv6 each device at home
+  has a public address of its own: put in the prefix of your network, such as
+  `2001:db8:1::/48`.
+- Trusted proxies and Cloudflare itself. Behind them the visitor is banned, not
+  the proxy; see [Client address](#client-address).
+
+What never counts:
+
+- Errors, however many.
+- WordPress's batch calls and list of users, which its own pages ask for.
+- A request that a web page made the browser send: a link, or a picture in a
+  forum post that points to `/.env`. Otherwise whoever can write there could
+  get your readers banned. Browsers have marked such requests since 2021
+  (Safari since 2023), but **only on https**. On a site that people open with
+  plain http this protection is missing.
+- Requests that sign in with a header (`Authorization`), and those that store or
+  list files (`PUT`, `PROPFIND` and the like). Backups and network drives do
+  that, and a folder of code has a `.git` in it. Some programs send a request
+  without the password first; that one counts only until the second follows.
+- An address that is not in `trusted_proxies` and says that it passes on
+  requests of others (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), whether it
+  connects directly or through one of your trusted proxies.
+- Requests sent by a Cloudflare Worker (`CF-Worker`). Whoever writes a Worker
+  can put any visitor address into them.
+- Requests seen only in the access log, on hosts without the tag.
+
+An attacker can make a request look like one of these, and is then not banned
+for it. That is on purpose: a scanner that is missed does less harm than a
+visitor, or everybody behind a proxy, locked out. A site in `ban_skip_hosts` or
+`ignore_hosts` lets everybody in, and probes there do not count.
+
+**To let somebody in again**, open Suspicious → "banned now" and press
+**Unban**. An address that keeps coming back for ordinary pages (at least 5 for
+each probe, in three or more different quarters of an hour) stands at the top of
+that list with a note, since it is likely a person or a monitor. If it is yours
+or one you trust, add it to `own_ips`, or it will be banned again for the same.
+**If you are banned yourself**, open Zoraxy's admin page from your own network.
+
+What to know:
+
+- **Is there another server in front of Zoraxy**, for example a rented one that
+  forwards its ports to your home? If it has a public address and adds no header,
+  all visitors look like that one address, and the first scanner gets everybody
+  refused. Put it in `own_ips`: then nobody is banned who comes that way, and
+  their probes are listed under "Your own addresses". Do **not** put it in
+  `trusted_proxies`. It passes on what the visitor wrote, so a visitor could
+  pose as anybody, and get them banned.
+- **Zoraxy does not ask plugins about every request.** On a site that may be
+  opened with plain http while the others need https, and on additional
+  listening ports of a site, it asks about none that comes in that way. A banned
+  address still gets in there, and its probes do not count.
+- **With PROXY protocol switched on**, Zoraxy believes the visitor address that
+  each connection begins with, whoever sends it. Let nobody but your own proxy
+  reach that port. Anybody else could pose as others, and get them banned.
+- Several people can share one address (a company, a school, a mobile network, a
+  VPN). A scanner among them gets them all refused for the time of the ban. That
+  also goes for a proxy behind Cloudflare, which names only the proxy.
+- Downloading three or more such files counts, also when they are meant to be
+  there: `docker-compose.yml`, `.git/...`, `db.sql.gz`. For a site from which
+  programs fetch these, use `ban_skip_hosts`.
+- A search engine that follows links to probe addresses on other people's pages
+  can be banned like anybody else.
+- An IPv6 address is banned alone, not its whole network. A scanner that
+  changes its address starts anew.
+- A ban is no replacement for updates. It stops lists of known weak spots being
+  tried one after the other, and not one well-aimed request. Whoever knows how
+  it works can stay below it.
+- The ban comes after Zoraxy's own checks (access rules, rate limit, login).
+  What Zoraxy refuses there never reaches the plugin and does not count. Pages
+  that Cloudflare has in its cache are still sent to a banned address by
+  Cloudflare.
+- Bans are kept in `data/bans.json` and survive a restart. With `mask_ips` on
+  they are kept in memory only, because the ban needs the full address, and a
+  restart lifts them. At most 20,000 addresses are banned at a time; after that
+  the ban that would end first gives way.
+- When the plugin is stopped or does not answer, Zoraxy lets everybody through.
+- In Traffic, refused requests count as blocked, with the rule "banned by this
+  plugin". In the access log Zoraxy names them
+  `plugin-deny:local.zoraxy.trafficanalytics:banned`.
 
 ## Client address
 
@@ -275,10 +397,10 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   `hours-YYYYMMDD.json.gz` with that day's hourly totals (busiest addresses,
   paths and so on) and `probes-YYYYMMDD.json.gz` with its probes and what
   their addresses asked for in the 24 hours after. All go when the day passes
-  `retention_days`.
+  `retention_days`. `bans.json` holds the addresses banned now.
 - The local port has no login of its own. Another user or program on the
   Zoraxy host can read the dashboard's data through it, and can post made-up
-  requests to the hook. Treat the host as trusted, as Zoraxy itself does for
+  requests to the hook, also to get an address banned, or lift a ban. Treat the host as trusted, as Zoraxy itself does for
   its plugins. A web page open in a browser on that host cannot post to the
   hook.
 - Query masking goes by parameter name. A secret under a harmless name, or one
