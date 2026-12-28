@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.9.2
+
+- Suspicious: "Look at these first" asks for 30 lost ordinary requests for
+  each probe, not 10. Scanners that came back for a day or two, and asked for
+  the front page each time, were still listed as likely people. Both are now
+  counted from up to a day before the period, so that a monitor is listed for
+  an hour as it is for a day.
+- Suspicious: a back door that an intruder uses no longer makes its site look
+  like one that answers everything. In 1.9.1 that could move real answers out
+  of "Check these paths".
+- Suspicious: "not found" to pages such as `/wp-login.php` or `/phpmyadmin/`
+  now also shows that a site does not answer everything.
+
 ## 1.9.1
 
 - Suspicious: "not found" to a `.php` path is no longer held against other

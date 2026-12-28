@@ -150,9 +150,10 @@ filters, and shows:
   injection, path tricks, control pages, back doors, scanner tools).
 - **What a ban would have done**: for example, 3 probes in 10 minutes = banned
   for 24 hours. It counts the addresses banned, the probes stopped and the
-  ordinary requests lost, and names the addresses that would lose far more
-  than they sent probes, in at least three different quarters of an hour.
-  Those are likely people; a scanner reads a whole site in one go.
+  ordinary requests lost, and names the addresses that would lose at least 30
+  for each probe they sent, in three or more different quarters of an hour,
+  counted from up to a day before the period. Those are likely people: a
+  scanner reads a whole site in one go, or keeps sending probes.
 - **Your own addresses** (`own_ips`), counted nowhere else in this view. The
   list as it is now is used for older days too.
 
@@ -182,6 +183,7 @@ What it cannot know:
   listed apart. That is likely, not certain, and a real file on such a site
   would look the same. Open the path yourself to be sure. Many servers say
   "not found" only to `.php` paths, so those are not held against the others.
+  A back door that answers is not counted as one of the programs.
 - Whether a probe in the query or the user agent did anything, or a call to
   `/wp-json/batch/v1`, which answers 207 also on a patched site. These are
   listed apart as well.

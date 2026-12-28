@@ -22,8 +22,8 @@ const (
 	// A banned address stands out when it lost this many ordinary answers for
 	// each of its probes, and in this many different quarters of an hour:
 	// likely a person or a monitor. A scanner that reads the whole site as
-	// well does so in one go.
-	ordinaryShare    = 10
+	// well does so in one go, and one that comes back sends probes each time.
+	ordinaryShare    = 30
 	ordinaryQuarters = 3
 
 	probeRows    = 200 // addresses listed
@@ -200,8 +200,10 @@ func (d *probeDay) judge(from, to int64, m map[string]*hostAnswers) {
 		if t := d.start + int64(it.T); it.Rule == 0 || t < from || t >= to || it.Flags&plain != plain {
 			continue
 		}
+		// Any "not found" shows that the site can say so. A script that an
+		// intruder left there answers for itself: it is no start page.
 		r := &probeRules[it.Rule-1]
-		if r.when != always || !answered(it.Status) && !gone(it.Status) {
+		if yes := answered(it.Status) && r.when == always && r.kind != kindDoor; !yes && !gone(it.Status) {
 			continue
 		}
 		if d.hosts[it.Host] == otherLabel { // that is not one site
@@ -227,9 +229,10 @@ type visitor struct {
 	recent   []int64         // its last probes, for the ban
 	until    int64           // banned until
 	wasIn    bool            // a ban was on during the period
-	lost     int
-	quarters int   // of an hour, in which a ban cost it an ordinary answer, also before the period
-	quarter  int64 // the last of them
+	lost     int             // ordinary answers a ban would have cost it, also those before the period
+	lostNow  bool            // one of them in the period
+	quarters int             // the different quarters of an hour they came in
+	quarter  int64           // the last of these
 	fromKind [8]int
 }
 
@@ -241,7 +244,7 @@ func (s *Store) Probes(ctx context.Context, q probeQuery) *probeResult {
 	sites := map[string]*hostAnswers{}
 	var days []*probeDay
 	for d := start - start%dayMs; d < q.to; d += dayMs {
-		day := s.probesOf(ctx, dayOf(d), d+dayMs > q.from)
+		day := s.probesOf(ctx, dayOf(d), d+dayMs > lead)
 		if day == nil {
 			break // ctx ended
 		}
@@ -429,9 +432,13 @@ func (v *probeView) ban(it probeItem, t int64, u *visitor, shown bool) bool {
 	}
 	if t < u.until {
 		lost := it.Rule == 0 && it.Status < 400 && it.Flags&probeBlocked == 0
-		if q := t / (hourMs / 4); lost && q != u.quarter {
-			u.quarter = q
-			u.quarters++
+		if lost {
+			u.lost++
+			u.lostNow = u.lostNow || shown
+			if q := t / (hourMs / 4); q != u.quarter {
+				u.quarter = q
+				u.quarters++
+			}
 		}
 		if !shown {
 			return true
@@ -446,7 +453,6 @@ func (v *probeView) ban(it probeItem, t int64, u *visitor, shown bool) bool {
 			return false
 		case lost:
 			v.res.Ban.Lost++
-			u.lost++
 		case it.Rule == 0:
 			v.res.Ban.Refused++
 		}
@@ -547,7 +553,7 @@ func (v *probeView) result() *probeResult {
 		if u.own > 0 {
 			continue
 		}
-		if u.quarters >= ordinaryQuarters && u.lost >= ordinaryShare*u.all {
+		if u.lostNow && u.quarters >= ordinaryQuarters && u.lost >= ordinaryShare*u.all {
 			res.Ban.Ordinary = append(res.Ban.Ordinary, banned{u.IP, u.CC, u.all, u.lost})
 		}
 		if u.N == 0 {

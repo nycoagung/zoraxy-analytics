@@ -215,13 +215,24 @@ func TestBanOfAnOrdinaryVisitorStandsOut(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		at(t, st, "0 10:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 10:00 203.0.113.5 GET www.example.com/.env 404")
 	}
-	for i := 0; i < 20; i++ { // in three quarters of an hour
-		at(t, st, "0 11:00 198.51.100.7 GET www.example.com/news 200", "0 11:15 198.51.100.7 GET www.example.com/news 200", "0 11:44 198.51.100.7 GET www.example.com/news 200")
+	for i := 0; i < 30; i++ { // in three quarters of an hour
+		for _, min := range []string{"00", "15", "44"} {
+			at(t, st, "0 11:"+min+" 198.51.100.7 GET www.example.com/news 200")
+			if i > 0 { // a scanner that comes back asks for the front page as well, and for names that are not in the list
+				at(t, st, "0 11:"+min+" 203.0.113.5 GET www.example.com/ 200")
+			}
+		}
 	}
-	at(t, st, "0 11:00 203.0.113.5 GET www.example.com/ 200", "0 11:15 203.0.113.5 GET www.example.com/ 200", "0 11:44 203.0.113.5 GET www.example.com/ 200")
 	b := look(st, 0, 1).Ban
-	if b.Addresses != 2 || len(b.Ordinary) != 1 || b.Ordinary[0].IP != "198.51.100.7" || b.Ordinary[0].Lost != 60 || b.Ordinary[0].N != 3 {
+	if b.Addresses != 2 || b.Lost != 90+87 || len(b.Ordinary) != 1 || b.Ordinary[0].IP != "198.51.100.7" || b.Ordinary[0].Lost != 90 || b.Ordinary[0].N != 3 {
 		t.Errorf("%+v", b)
+	}
+	page, err := os.ReadFile("ui/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if say := fmt.Sprintf("at least %d ordinary requests for each probe", ordinaryShare); !strings.Contains(string(page), say) {
+		t.Errorf("the page does not say %q", say)
 	}
 }
 
@@ -800,7 +811,7 @@ func TestAnswersToPHPPathsAreJudgedApart(t *testing.T) {
 		t.Errorf("a planted script is not shown: %+v", a.Look)
 	}
 	// a site that sends its start page for .php paths as well
-	for _, p := range []string{".env", "phpinfo.php", "alfanew.php"} {
+	for _, p := range []string{".env", "phpinfo.php", "vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php"} {
 		at(t, st, "0 03:00 203.0.113.5 GET app.example.com/"+p+" 200")
 	}
 	if a := look(st, 0, 1).Answers; a.NLook != 1 || a.NPage != 7 {
@@ -829,6 +840,92 @@ func TestAnswersToPHPPathsAreJudgedApart(t *testing.T) {
 	}
 }
 
+// What a site is taken to do, by its answers to .php paths and to others.
+func TestSiteThatAnswersEverything(t *testing.T) {
+	three, two := map[string]bool{"env": true, "vcs": true, "compose": true}, map[string]bool{"env": true, "vcs": true}
+	php, same := map[string]bool{"php": true}, map[string]bool{"env": true}
+	for _, c := range []struct {
+		name                                 string
+		h                                    hostAnswers
+		other, otherPHP, saysNo, saysNoToPHP bool
+	}{
+		{"says yes to all", hostAnswers{php: answerCount{php, 9, 0}, other: answerCount{two, 9, 0}}, true, true, false, false},
+		{"no .php path was asked for", hostAnswers{other: answerCount{three, 9, 0}}, true, true, false, false},
+		{"no to .php paths alone", hostAnswers{php: answerCount{nil, 0, 1}, other: answerCount{three, 9, 0}}, true, false, false, true},
+		{"yes to some .php paths, no to more", hostAnswers{php: answerCount{php, 3, 4}, other: answerCount{three, 9, 0}}, true, false, false, true},
+		{"the same number", hostAnswers{php: answerCount{php, 4, 4}, other: answerCount{three, 9, 0}}, true, false, false, true},
+		{"yes to more .php paths", hostAnswers{php: answerCount{php, 5, 4}, other: answerCount{two, 9, 0}}, true, true, false, true},
+		{"no to more paths in all", hostAnswers{php: answerCount{php, 5, 4}, other: answerCount{two, 1, 2}}, false, false, true, true},
+		{"too few programs", hostAnswers{php: answerCount{same, 9, 0}, other: answerCount{two, 9, 0}}, false, false, false, false},
+		{"no to other paths", hostAnswers{other: answerCount{three, 3, 3}}, false, false, true, true},
+	} {
+		if a, b := c.h.everything(false), c.h.everything(true); a != c.other || b != c.otherPHP {
+			t.Errorf("%s: everything %v, for .php %v", c.name, a, b)
+		}
+		if a, b := c.h.saysNo(false), c.h.saysNo(true); a != c.saysNo || b != c.saysNoToPHP {
+			t.Errorf("%s: says no %v, for .php %v", c.name, a, b)
+		}
+	}
+}
+
+// An intruder who uses a planted script must not make the site look like one
+// that answers everything: the leaks he came through would no longer be shown.
+func TestPlantedScriptHidesNothing(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 01:00 203.0.113.5 GET shop.example.com/.env 200", "0 01:00 203.0.113.5 GET shop.example.com/.git/config 200")
+	for _, p := range []string{"alfanew.php", "wso.php", "lock360.php"} {
+		at(t, st, "0 02:00 203.0.113.5 GET shop.example.com/"+p+" 404")
+	}
+	for i := 0; i < 9; i++ {
+		at(t, st, "0 03:00 203.0.113.9 GET shop.example.com/wp-conflg.php 200")
+	}
+	if a := look(st, 0, 1).Answers; a.NLook != 11 || a.NPage != 0 {
+		t.Errorf("%d to look at, %d normal pages", a.NLook, a.NPage)
+	}
+	// nor must WordPress's list of users, which is there on most of its sites
+	for i := 0; i < 4; i++ {
+		at(t, st, "0 03:00 203.0.113.9 GET blog.example.com/wp-json/wp/v2/users 200")
+	}
+	at(t, st, "0 03:00 203.0.113.9 GET blog.example.com/.env 200", "0 03:00 203.0.113.9 GET blog.example.com/.git/config 200")
+	if a := look(st, 0, 1).Answers; a.NLook != 17 || a.NPage != 0 {
+		t.Errorf("a list of users: %d to look at, %d normal pages", a.NLook, a.NPage)
+	}
+}
+
+// "Not found" is worth as much when it was the answer to a page that is
+// ordinary elsewhere.
+func TestEveryNotFoundIsHeldAgainstAnAnswer(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	for _, host := range []string{"dev", "cloud"} { // a folder with these files in it, and a site that sends its start page
+		for _, p := range []string{".env", ".git/config", "docker-compose.yml"} {
+			at(t, st, "0 01:00 203.0.113.5 GET "+host+".example.com/"+p+" 200", "0 01:01 203.0.113.5 GET "+host+".example.com/"+p+" 200")
+		}
+	}
+	for _, p := range []string{"manager/html", "phpmyadmin/", "server-status", "cgi-bin/luci/", "solr/admin/cores", "owa/auth/logon.aspx"} {
+		at(t, st, "0 02:00 203.0.113.5 GET dev.example.com/"+p+" 404")
+	}
+	at(t, st, "0 02:00 203.0.113.5 GET cloud.example.com/wp-login.php 404", "0 02:00 203.0.113.5 GET cloud.example.com/xmlrpc.php 404", "0 03:00 203.0.113.9 GET cloud.example.com/phpinfo.php 200")
+	got := map[string]int{}
+	a := look(st, 0, 1).Answers
+	for _, r := range a.Look {
+		got[r.Host+" "+r.Why] += r.N
+	}
+	if want := map[string]int{"dev.example.com differs": 6, "cloud.example.com differs": 1}; !reflect.DeepEqual(got, want) || a.NPage != 6 {
+		t.Errorf("%v, %d normal pages", got, a.NPage)
+	}
+}
+
+// The answer to a script counts by itself for the owner's own probes as well.
+func TestOwnProbeOfAPlantedScript(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	for _, p := range []string{".env 200", ".git/config 200", "docker-compose.yml 200", "phpinfo.php 404", "alfanew.php 200"} {
+		at(t, st, "0 01:00 198.51.100.7 GET cloud.example.com/"+p)
+	}
+	if r := look(st, 0, 1, own("198.51.100.7")); r.Own[0].N != 5 || r.Own[0].Look != 1 {
+		t.Errorf("%+v", r.Own)
+	}
+}
+
 // Many scanners read the whole site as well, within a minute or two. A person
 // or a monitor keeps coming.
 func TestOrdinaryVisitorKeepsComing(t *testing.T) {
@@ -839,12 +936,12 @@ func TestOrdinaryVisitorKeepsComing(t *testing.T) {
 	at(t, st, "0 11:20 203.0.113.5 GET www.example.com/old 404", "0 11:40 203.0.113.5 GET www.example.com/old 404", "0 12:00 203.0.113.5 GET www.example.com/old 404")
 	for i := 0; i < 90; i++ {
 		at(t, st, fmt.Sprintf("0 10:%02d 203.0.113.5 GET www.example.com/page 200", 14+i/45)) // over a quarter past
-		for j := 0; j < 4; j++ {
+		for j := 0; j < 9; j++ {
 			at(t, st, fmt.Sprintf("0 %02d:%02d 198.51.100.7 GET www.example.com/page 200", 10+(i+1)/60, (i+1)%60))
 		}
 	}
 	r := look(st, 0, 1)
-	if r.Ban.Lost != 90+360 {
+	if r.Ban.Lost != 90+810 {
 		t.Errorf("%d lost", r.Ban.Lost)
 	}
 	if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].IP != "198.51.100.7" || r.Ban.NOrdinary != 1 {
@@ -852,8 +949,79 @@ func TestOrdinaryVisitorKeepsComing(t *testing.T) {
 	}
 	// also when only the last minutes are on show
 	r = look(st, 0, 1, func(q *probeQuery) { q.from, q.to = q.from+11*hourMs+20*60000, q.from+11*hourMs+31*60000 })
-	if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].Lost != 44 {
+	if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].Lost != 810 || r.Ban.Lost != 99 {
 		t.Errorf("short period: %+v", r.Ban)
+	}
+	// but not when it lost nothing in them
+	if r = look(st, 0, 1, func(q *probeQuery) { q.from = q.from + 12*hourMs }); len(r.Ban.Ordinary) != 0 {
+		t.Errorf("hours later: %+v", r.Ban)
+	}
+}
+
+// A monitor that asks once a minute stands out for an hour as for a day.
+func TestMonitorStandsOutInAnyPeriod(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404", "0 02:00 198.51.100.7 GET www.example.com/wp-login.php 404")
+	for i := 1; i < 6*60; i++ {
+		at(t, st, fmt.Sprintf("0 %02d:%02d 198.51.100.7 GET www.example.com/health 200", 2+i/60, i%60))
+	}
+	for _, hours := range []int64{24, 2, 1} {
+		r := look(st, 0, 1, func(q *probeQuery) {
+			if hours < 24 {
+				q.from, q.to = q.from+(8-hours)*hourMs, q.from+8*hourMs
+			}
+		})
+		if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].Lost != 6*60-1 || r.Ban.Ordinary[0].N != 3 {
+			t.Errorf("%d hours: %+v", hours, r.Ban)
+		}
+	}
+}
+
+// What it lost before the period may be on a day before which it was known by
+// a probe of the day before that.
+func TestMonitorStandsOutAfterMidnight(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	probe := func(when string) {
+		for i := 0; i < 3; i++ {
+			at(t, st, when+" 198.51.100.7 GET www.example.com/wp-login.php 404")
+		}
+	}
+	probe("0 23:56")
+	for i := 0; i < 24*60-3; i++ {
+		at(t, st, fmt.Sprintf("1 %02d:%02d 198.51.100.7 GET www.example.com/health 200", i/60, i%60))
+	}
+	probe("1 23:57")
+	for i := 0; i < 60; i++ {
+		at(t, st, fmt.Sprintf("2 00:%02d 198.51.100.7 GET www.example.com/health 200", i))
+	}
+	st.Flush()
+	for name, st := range map[string]*Store{"kept in memory": st, "from the files": openStore(t, st.dir)} {
+		r := look(st, 2, 3, func(q *probeQuery) { q.from, q.to = q.from+5*60000, q.from+hourMs })
+		if len(r.Ban.Ordinary) != 1 || r.Ban.Ordinary[0].N != 6 || r.Ban.Ordinary[0].Lost < 1400 {
+			t.Errorf("%s: %+v", name, r.Ban)
+		}
+	}
+}
+
+// A saved day is of use only if it is not refused for what was put into it.
+func TestSavedDayIsRead(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/phpinfo.php 404 blacklist", "0 10:01 203.0.113.5 GET www.example.com/phpinfo.php 0 unlogged")
+	st.Flush()
+	day := dayOf(savedTestDay())
+	d := st.probesOf(context.Background(), day, true)
+	st.saveProbes(day, d)
+	f, err := os.Open(st.probesPath(day))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sv, err := decodeProbes(f, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sv.day(d.start).items; !reflect.DeepEqual(got, d.items) {
+		t.Errorf("read %+v, was %+v", got, d.items)
 	}
 }
 
