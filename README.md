@@ -29,11 +29,13 @@ arrow keys and press Enter). **Dates** chooses a range of whole days, up to
 31. It stays open with the dates on show until you close it or pick Realtime,
 Hour, Day, Week or Month; the arrows then move by the same length.
 
-**Suspicious**, beside the title, shows who is looking for weaknesses in your
-sites and whether a probe got an answer; see
+The page has four tabs. **Traffic** is the one above. **Suspicious** shows who
+is looking for weaknesses in your sites and whether a probe got an answer; see
 [Suspicious visitors](#suspicious-visitors). An address that sends several such
 probes is refused for a day on every site whose tag has this plugin, unless you
-switch that off; see [Automatic ban](#automatic-ban).
+switch that off. **Banned** lists these addresses and lets one in again; see
+[Automatic ban](#automatic-ban). **Settings** is where you change how all this
+works; see [Settings](#settings).
 
 Per request it records: time, host (origin), client IP, country, method, path,
 query (secret-looking values masked), status, Zoraxy rule (served, blacklist,
@@ -68,8 +70,11 @@ Needs Docker only.
 ./build.sh fuzz   # the fuzzer on each reader of outside input (FUZZTIME=30s each)
 ```
 
+The page has tests of its own, which need Node 22 and Chrome instead of Docker:
+`node --test tools/page_test.mjs`.
+
 Every pull request and every push to `main` runs the tests (also under the
-race detector), the build and a short fuzz on GitHub
+race detector), those of the page, the build and a short fuzz on GitHub
 (`.github/workflows/ci.yml`). `go test -run '^$' -bench . -benchmem` measures
 the paths that do the most work.
 
@@ -118,34 +123,43 @@ history appears straight away.
 
 ## Settings
 
-Optional `config.json` in the plugin folder (see `config.example.json`); restart
-the plugin after changing it. If the file is there but cannot be read (a typing
-mistake in the JSON, a wrong kind of value), the plugin records nothing and the
-page says so: the file may hold privacy settings that the defaults would undo.
-The same goes for an entry of `ignore_ips`, `trusted_proxies` or `own_ips` that
-is not an address or a CIDR. While that lasts nobody is banned either. A mistake
-in a setting of the ban (`auto_ban` and those that begin with `ban_`) switches
-off the ban alone, and the page says which one it is. A setting the plugin does
-not know is ignored, with a note on the page.
+Open the **Settings** tab, change what you like and press **Save**. It is in
+force at once, without a restart. What you change waits at the bottom of the page
+until you save it, also while you look at another tab. The page asks first when a
+save would delete stored requests or let banned addresses in again, also when the
+reason is something you changed in the file by hand.
 
-The ban can also be set on the page, under Suspicious, without a restart: its
-three numbers, and whether it is on. The page writes them into `config.json` and
-leaves everything else in the file as it is. If you have changed other settings
-of the ban in the file since the last start, they take effect with it. Zoraxy
-must be allowed to write there.
+The page writes into `config.json` in the plugin folder and leaves everything
+else in the file as it is, also the entries of a list that you did not touch (a
+list that you change there is written in one line); Zoraxy must be allowed to
+write there. You can also edit the file by hand (see `config.example.json`) and
+restart the plugin. Without a restart, your changes there take effect with the
+next Save on the page. Five settings are only in the file, and always need a
+restart: `log_dir`, `log_prefix`, `data_dir`, `backfill` and `trusted_proxies`.
+A wrong value there stops the recording, or lets visitors pose as somebody else.
+
+If the file is there but cannot be read (a typing mistake in the JSON, a wrong
+kind of value), the plugin records nothing and the page says so: the file may
+hold privacy settings that the defaults would undo. Nor does it delete old
+requests or download the city database, as it cannot tell what you chose. The
+same goes for an entry of `ignore_ips`, `trusted_proxies` or `own_ips` that is
+not an address or a CIDR. While that lasts nobody is banned either. A mistake in
+a setting of the ban (`auto_ban` and those that begin with `ban_`) switches off
+the ban alone; the Settings tab says which one it is, and can put it right. A
+setting the plugin does not know is ignored, with a note on the page.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `log_dir` | `../../log` | Zoraxy log folder, relative to the plugin folder or absolute |
 | `log_prefix` | `zr` | Start of the log file names (`zr_YYYY-M.log`) |
 | `data_dir` | `data` | Where requests are stored, relative to the plugin folder or absolute |
-| `retention_days` | 90 | Days of requests kept |
-| `store_query` | true | Keep query strings (values of names like token, key, password are masked) |
-| `mask_ips` | false | Store only /24 (IPv4) and /48 (IPv6) prefixes, and no source port |
+| `retention_days` | 90 | Days of requests kept. With fewer days, older requests are deleted at once. The page takes up to 3650 |
+| `store_query` | true | Keep query strings (values of names like token, key, password are masked). A change does not touch requests that are already stored |
+| `mask_ips` | false | Store only /24 (IPv4) and /48 (IPv6) prefixes, and no source port. A change does not touch requests that are already stored |
 | `backfill` | true | Read existing log files on first start |
 | `trusted_proxies` | Cloudflare's ranges | Addresses or CIDRs whose forwarding headers are believed. An empty list means Cloudflare's ranges; a list you give replaces them, so add Cloudflare's again if you still use it. The `CF-*` headers are believed only from Cloudflare's own ranges either way. See [Client address](#client-address) |
 | `ignore_hosts`, `ignore_ips` | empty | Never recorded. A host is written as its name alone: no scheme, port or path, and no `*` |
-| `own_ips` | empty | Your own addresses or CIDRs. They are never banned, and the Suspicious view shows them apart and never counts them as suspicious. They are recorded like all others |
+| `own_ips` | empty | Your own addresses or CIDRs. They are never banned (adding one lifts its ban), and the Suspicious view shows them apart and never counts them as suspicious. They are recorded like all others |
 | `auto_ban` | true | Refuse addresses that probe your sites, see [Automatic ban](#automatic-ban). `false` switches it off and lifts every ban |
 | `ban_probes`, `ban_minutes`, `ban_hours` | 3, 10, 24 | So many different probes within so many minutes bring a ban of so many hours. At most 20, 60 and 168 (a week) |
 | `ban_skip_hosts` | empty | Sites without the ban: nobody is refused there, and probes there do not count. Written like `ignore_hosts` |
@@ -159,22 +173,13 @@ filters, and shows:
 
 - **Probes that got an answer**, at the top: a request for something no site
   should give away that got a success status (2xx), by site and path.
-- **Suspicious addresses**: country, first and last probe, number of probes,
-  sites tried and the kinds of probe (secret files, WordPress, code
-  injection, path tricks, control pages, back doors, scanner tools).
-- **Banned now**: every address that is refused at the moment, what led to it,
-  until when, and a button that lifts the ban.
-- **What a ban would have done**: other numbers to try on the stored requests.
-  **Use these numbers** makes them those of the ban, at once and for good. The
-  preview reckons with bans of a day at most, because ordinary requests are kept
-  for no longer after a probe. It counts the addresses banned,
-  the probes stopped and the ordinary requests lost, and names the addresses
-  that would lose at least 30 for each probe they sent, in three or more
-  different quarters of an hour, counted from up to a day before the period.
-  Those are likely people: a scanner reads a whole site in one go, or keeps
-  sending probes.
-- **Your own addresses** (`own_ips`), counted nowhere else in this view. The
-  list as it is now is used for older days too.
+- **Who is looking for weaknesses**: each address with its country, first and
+  last probe, number of probes, sites tried and the kinds of probe (secret files,
+  WordPress, code injection, path tricks, control pages, back doors, scanner
+  tools). **Banned** beside one leads to its ban.
+- **Your own addresses** (`own_ips`), counted nowhere else in this view. When a
+  probe from one of them got an answer, a note at the top says so. The list as it
+  is now is used for older days too.
 
 Nothing is changed in Zoraxy, and no request is made to your sites.
 
@@ -216,13 +221,6 @@ What it cannot know:
   of a ban. The real ban is of single addresses. Your own
   addresses are told apart when a request is recorded, so an address added to
   `own_ips` later is not found in older days.
-- The ban preview knows less than the ban. What the request headers say is
-  mostly not stored: that a web page made the browser send it, that it signs in,
-  or that an unknown proxy or a Cloudflare Worker passed it on. The preview
-  counts such probes, so it may show more bans than there would be.
-- Several people can share one address. The ban preview cannot tell them
-  apart, and "ordinary requests" also holds the harmless part of a scan, so the
-  number lost is the highest it can be.
 
 The first look at a long period after an update reads each day once, about
 half a second for 200,000 requests; the plugin also does this by itself, one
@@ -233,9 +231,8 @@ seconds.
 ## Automatic ban
 
 **It is on from the first start, on every site whose tag has this plugin.** To
-switch it off, open Suspicious and press **Switch the ban off**, or set
-`"auto_ban": false` in `config.json` and restart the plugin. That lifts every
-ban.
+switch it off, open **Settings**, clear the box under "Automatic ban" and press
+Save. That lifts every ban.
 
 An address that sends 3 different [probes](#suspicious-visitors) within 10
 minutes is refused for 24 hours on all these sites. Zoraxy answers it with a
@@ -291,20 +288,40 @@ for it. That is on purpose: a scanner that is missed does less harm than a
 visitor, or everybody behind a proxy, locked out. A site in `ban_skip_hosts` or
 `ignore_hosts` lets everybody in, and probes there do not count.
 
-**To let somebody in again**, open Suspicious → "banned now" and press
-**Unban**. An address that keeps coming back for ordinary pages (at least 5 for
-each probe, in three or more different quarters of an hour) stands at the top of
-that list with a note, since it is likely a person or a monitor. If it is yours
-or one you trust, add it to `own_ips`, or it will be banned again for the same.
+**To let somebody in again**, open **Banned**, find the address and press
+**Unban**. The list shows 200 at most; the search looks at all of them, for an
+address, a country, a site, a path or a kind of probe. A click on the address
+shows what led to its ban. One that keeps coming back for ordinary pages (at
+least 5 for each probe, in three or more different quarters of an hour) stands
+at the top of the list with a note, since it is likely a person or a monitor. If
+it is yours or one you trust, add it to your own addresses, or it will be banned
+again for the same.
 **If you are banned yourself**, open Zoraxy's admin page from your own network.
+
+**Other numbers** can be tried under Settings before you save them. The page says
+what they would have done in the last 7 days: the addresses banned, the probes
+stopped and the ordinary requests lost. It names the addresses that would lose at
+least 30 for each probe they sent, in three or more different quarters of an hour.
+Those are likely people: a scanner reads a whole site in one go, or keeps sending
+probes. This preview
+
+- reckons with bans of a day at most, because ordinary requests are kept for no
+  longer after a probe;
+- knows less than the ban. What the request headers say is mostly not stored: that
+  a web page made the browser send it, that it signs in, or that an unknown proxy
+  or a Cloudflare Worker passed it on. It counts such probes, so it may show more
+  bans than there would be;
+- cannot tell apart several people who share one address, and counts the harmless
+  part of a scan as ordinary requests, so the number lost is the highest it can be.
 
 What to know:
 
 - **Is there another server in front of Zoraxy**, for example a rented one that
-  forwards its ports to your home? If it has a public address and adds no header,
-  all visitors look like that one address, and the first scanner gets everybody
-  refused. Put it in `own_ips`: then nobody is banned who comes that way, and
-  their probes are listed under "Your own addresses". Do **not** put it in
+  forwards its ports to your home? If it has a public address and adds no
+  header, all visitors look like that one address, and the first scanner gets
+  everybody refused. Put it in `own_ips`: then nobody is banned who comes that
+  way, and their probes are listed under "Your own addresses", and the
+  Suspicious page says when one got an answer. Do **not** put it in
   `trusted_proxies`. It passes on what the visitor wrote, so a visitor could
   pose as anybody, and get them banned.
 - **Zoraxy does not ask plugins about every request.** On a site that may be
@@ -378,10 +395,10 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 - This is the plugin's only outbound connection. No visitor data is sent;
   every lookup is local.
 - The files are kept in `geo/` in the plugin folder (`city-ipv4.mmdb`,
-  `city-ipv6.mmdb`). Set `"city_update": false` to stop the downloads. Any
-  other `.mmdb` city database you put in `geo/` (DB-IP's own file,
-  GeoLite2-City) is read as well at the next start. To replace such a file
-  while the plugin runs, copy the new one beside it and `mv` it over the old
+  `city-ipv6.mmdb`). Switch it off under Settings to stop the downloads, also
+  one that is running. Any other `.mmdb` city database you put in `geo/` (DB-IP's
+  own file, GeoLite2-City) is read as well at the next start. To replace such a
+  file while the plugin runs, copy the new one beside it and `mv` it over the old
   name; do not overwrite it in place.
 - A request gets a city when it is recorded. Requests recorded before the
   database was loaded have none, and a city is left out when the city and
@@ -412,11 +429,13 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
 - The local port has no login of its own. Another user or program on the
   Zoraxy host can read the dashboard's data through it, and can post made-up
   requests to the hook, also to get an address banned, lift a ban, or change the
-  settings of the ban. Treat the host as trusted, as Zoraxy itself does for its
-  plugins. A web page open in a browser on that host can do none of this.
-- The page can change two things: it lifts bans, and it writes `auto_ban`,
-  `ban_probes`, `ban_minutes` and `ban_hours` into `config.json`. It takes only
-  `true`, `false` and numbers within their limits, and no other setting.
+  settings, with which it can delete stored requests. Treat the host as trusted,
+  as Zoraxy itself does for its plugins. A web page open in a browser on that host
+  can do none of this.
+- The page can change two things: it lifts bans, and it writes settings into
+  `config.json`. It takes only `true`, `false`, numbers within their limits,
+  addresses and host names. The folders and the trusted proxies are not among
+  them.
 - Query masking goes by parameter name. A secret under a harmless name, or one
   that is part of the path (a share link, a webhook address), is stored as it
   is; set `store_query` to false or use `ignore_hosts` where that matters. A

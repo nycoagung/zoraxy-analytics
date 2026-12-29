@@ -412,7 +412,7 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 }
 
 // read returns the number of a query, or without a good one that of config.json.
-func (l banLimit) read(s string, set int) int {
+func (l numLimit) read(s string, set int) int {
 	if n, err := strconv.Atoi(s); err == nil && l.bad("", n) == "" {
 		return n
 	}
@@ -426,11 +426,12 @@ func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	c := a.pipe.bans.settings()
+	c := a.pipe.config()
 	c.BanProbes, c.BanMinutes, c.BanHours = banN.read(q.Get("ban_n"), c.BanProbes), banMin.read(q.Get("ban_min"), c.BanMinutes), banH.read(q.Get("ban_h"), c.BanHours)
 	rule := c.banRule()
 	rule.ban = min(rule.ban, probeMemory) // so long are ordinary requests kept after a probe
-	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: a.cfg.OwnIPs, banRule: rule, skip: hostSet(c.BanSkipHosts), safe: a.pipe.bans.safe})
+	res := a.store.Probes(r.Context(), probeQuery{from: win.from, to: win.to, f: parseFilter(r), own: c.OwnIPs, banRule: rule, skip: hostSet(c.BanSkipHosts), safe: a.pipe.bans.never()})
+	a.pipe.bans.mark(res.Rows)
 	writeJSON(w, r, struct {
 		*probeResult
 		Range    string         `json:"range"`
@@ -445,7 +446,7 @@ func (a *App) handleProbes(w http.ResponseWriter, r *http.Request) {
 		Query    bool           `json:"store_query"`
 		Mask     bool           `json:"mask_ips"`
 	}{res, name, win.from, win.to, win.bucket, now.UnixMilli(), now.UnixMilli() >= win.end+settleMs,
-		map[string]int{"n": c.BanProbes, "min": c.BanMinutes, "h": c.BanHours}, len(probeRules), probeDate, a.cfg.StoreQuery, a.cfg.MaskIPs})
+		map[string]int{"n": c.BanProbes, "min": c.BanMinutes, "h": c.BanHours}, len(probeRules), probeDate, c.StoreQuery, c.MaskIPs})
 }
 
 func (a *App) handleLive(w http.ResponseWriter, r *http.Request) {
@@ -571,13 +572,14 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	tail["catching_up"] = a.catchingUp
 	a.mu.Unlock()
 	ready, n, src := a.geo.Ready()
+	c := a.pipe.config()
 	writeJSON(w, r, map[string]any{
 		"version": version, "zoraxy": a.zoraxyVersion, "started": a.started.UnixMilli(), "now": time.Now().UnixMilli(),
 		"log": tail, "pipeline": a.pipe.Counters(), "store": a.store.Stats(),
 		"geo":  map[string]any{"ready": ready, "ranges": n, "source": src},
-		"city": a.city.Status(),
-		"config": map[string]any{"retention_days": a.cfg.RetentionDays, "store_query": a.cfg.StoreQuery, "mask_ips": a.cfg.MaskIPs, "cloudflare_country": a.cfg.CloudflareCountry, "city_update": a.cfg.CityUpdate,
-			"error": a.cfg.Err, "ban_error": a.pipe.bans.wrong(), "warning": a.cfg.Warn},
+		"city": a.city.Status(), "banned": a.pipe.bans.count(),
+		"config": map[string]any{"retention_days": c.RetentionDays, "store_query": c.StoreQuery, "mask_ips": c.MaskIPs, "cloudflare_country": c.CloudflareCountry, "city_update": c.CityUpdate,
+			"error": c.Err, "ban_error": c.BanErr, "warning": c.Warn},
 	})
 }
 

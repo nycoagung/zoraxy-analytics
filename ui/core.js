@@ -7,10 +7,11 @@ const OUTCOMES = ['Served', 'Client error (4xx)', 'Server error (5xx)', 'Blocked
 const OUTCOME_KEYS = ['served', 'client error', 'server error', 'blocked'];
 const RANGE_LABEL = { '30m': 'Last 30 minutes', '1h': 'Last hour', '24h': 'Day', '7d': 'Week', '30d': 'Month' };
 
+const MAIN_CARDS = 6; // the first ones; the rest is folded away
 const CARDS = [
-  ['host', 'Hosts (origin)'], ['path', 'Requested paths'], ['cc', 'Countries'], ['city', 'Cities'], ['ip', 'Client IPs'],
-  ['ref', 'Referrers'], ['dev', 'Devices'], ['br', 'Browsers and clients'], ['os', 'Operating systems'],
-  ['status', 'Status codes'], ['outcome', 'Outcome'], ['class', 'Zoraxy rule'], ['method', 'Methods'],
+  ['host', 'Hosts (origin)'], ['path', 'Requested paths'], ['cc', 'Countries'], ['ip', 'Client IPs'],
+  ['status', 'Status codes'], ['br', 'Browsers and clients'],
+  ['city', 'Cities'], ['ref', 'Referrers'], ['dev', 'Devices'], ['os', 'Operating systems'], ['outcome', 'Outcome'], ['class', 'Zoraxy rule'], ['method', 'Methods'],
   ['bot', 'Bots and tools'], ['port', 'Destination ports'], ['proto', 'Protocol'], ['sch', 'Scheme'],
   ['via', 'Arrived via'], ['edge', 'Cloudflare edge'], ['lang', 'Languages'], ['src', 'Data source'],
 ];
@@ -34,7 +35,7 @@ const HISTORY_ROWS = 300;  // rows in the list of a Day, Week or Month
 const MAX_SHIFT = 400;     // periods the server lets one page back
 const MAX_DAYS = 31;       // the longest date range the server takes
 const PULSE_MAX_AGE = 8000; // ms: older requests get no ring on the map
-const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000, BANS_EVERY = 10000; // ms
+const FEED_EVERY = 2000, SUMMARY_EVERY = 5000, STATUS_EVERY = 15000, VIEW_EVERY = 10000; // ms
 const SLOW_TICKS = 6;      // summary ticks between refreshes of Day, Week and Month
 const HOUR_MS = 3600000, DAY_MS = 24 * HOUR_MS;
 const framed = window.self !== window.top;
@@ -43,9 +44,10 @@ const framed = window.self !== window.top;
 // expanded: card dimension -> true. gen counts view changes, so an answer to a
 // request made for an earlier view can be told apart and dropped. from and to
 // (ms, to not included) are a period chosen by a bar of the chart or by dates;
-// 0 while a range is on show, and range and shift are then the view to go back to. view is 'traffic' or
-// 'suspicious'; ban is the ban its preview tries, null for the usual one (see probes.js).
-const state = { view: 'traffic', ban: null, range: '30m', shift: 0, from: 0, to: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
+// 0 while a range is on show, and range and shift are then the view to go back to. view is one of VIEWS.
+const VIEWS = ['traffic', 'suspicious', 'banned', 'settings'];
+const state = { view: 'traffic', range: '30m', shift: 0, from: 0, to: 0, filters: {}, q: '', paused: false, seq: 0, boot: 0, expanded: {}, gen: 0 };
+const hasPeriod = () => state.view === 'traffic' || state.view === 'suspicious'; // the others show how things are now
 let lastSummary = null;  // the summary on show; in the Suspicious view its answer, which has the period but no series
 let shownGen = -1;       // the view (state.gen) that lastSummary is for
 let skew = 0;            // ms the plugin's clock is ahead of this browser's
@@ -129,7 +131,6 @@ function label(dim, k) {
 function saveHash() {
   const p = new URLSearchParams();
   if (state.view !== 'traffic') p.set('view', state.view);
-  if (state.ban) p.set('ban', state.ban.join('-'));
   p.set('range', state.range);
   if (state.shift) p.set('shift', state.shift);
   if (isCustom()) { p.set('from', state.from); p.set('to', state.to); }
@@ -149,8 +150,7 @@ function cutKey(s) {
 }
 function loadHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  if (p.get('view') === 'suspicious') state.view = 'suspicious';
-  state.ban = banOf((p.get('ban') || '').split('-').map(Number));
+  if (VIEWS.includes(p.get('view'))) state.view = p.get('view');
   if (Object.hasOwn(RANGE_LABEL, p.get('range'))) state.range = p.get('range');
   state.shift = Math.min(MAX_SHIFT, Math.max(0, parseInt(p.get('shift') || '0', 10) || 0));
   const from = Number(p.get('from')), to = Number(p.get('to'));
@@ -168,8 +168,24 @@ function query(extra) {
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
   return p.toString();
 }
+// post sends what somebody changed on the page. It returns what went wrong, or what the plugin asks first; both are ''
+// when it is done.
+const SIGNED_OUT = 'you are no longer signed in to Zoraxy. Reload the page.', UNREACHED = 'the plugin cannot be reached.';
+let csrf = ''; // Zoraxy lets a POST through only with this; the lists of bans and settings bring it
+async function post(path, body) {
+  try {
+    const r = await fetch('api/' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body) });
+    if (r.redirected) return { wrong: SIGNED_OUT, ask: '' };
+    if (r.ok) return { wrong: '', ask: '' };
+    if (r.status === 428) return { wrong: '', ask: (await r.text()).trim() };
+    // the plugin's own words; those of Zoraxy, about its token, would help nobody
+    if ([400, 404, 409, 500].includes(r.status)) return { wrong: cutKey((await r.text()).trim()) + '.', ask: '' };
+    return { wrong: 'HTTP ' + r.status + '. Reload the page and try again.', ask: '' };
+  } catch (e) { return { wrong: UNREACHED, ask: '' }; }
+}
 async function getJSON(url, signal) {
   const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
+  if (r.redirected) throw new Error(SIGNED_OUT); // to the page where one signs in
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
 }
@@ -178,12 +194,39 @@ async function getJSON(url, signal) {
 const api = (path, extra) => getJSON('api/' + path + '?' + query(extra), viewCtl.signal);
 
 // ---------- header, chips ----------
+function online(ok) {
+  $('live').className = ok ? 'live on' : 'live off';
+  setText($('liveText'), !ok ? 'not connected' : hasPeriod() && isOver() ? 'history' : 'live');
+}
+function setView(view) {
+  if (view === state.view) return;
+  state.view = view;
+  lastSummary = null; // the other view's: this one cannot be drawn from it
+  changed();
+  loadView();
+  preview(); // or its end
+  window.scrollTo(0, 0);
+}
+// loadView asks for what a view without a period shows.
+function loadView() {
+  if (state.view === 'banned') loadBans();
+  else if (state.view === 'settings') loadSettings();
+}
+// showRequests goes to Traffic, to the requests that a row stands for. A row of the Suspicious page is about the
+// period and the filters on show; from the others, which have none, it goes to a range, and to these requests alone.
+function showRequests(filters, range) {
+  if (range) Object.assign(state, { range, shift: 0, from: 0, to: 0, q: '', filters: {} });
+  for (const [k, v] of Object.entries(filters)) state.filters[k] = cutKey(v);
+  setView('traffic');
+  focusChips();
+}
 function renderControls() {
-  const traffic = state.view === 'traffic';
-  for (const b of $('views').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.view === state.view));
-  $('traffic').hidden = $('export').hidden = !traffic;
-  $('suspicious').hidden = traffic;
-  renderProbeControls();
+  for (const b of $('views').querySelectorAll('button')) {
+    if (b.dataset.view === state.view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
+  for (const v of VIEWS) $(v).hidden = v !== state.view;
+  $('periodBar').hidden = !hasPeriod();
+  $('export').hidden = state.view !== 'traffic';
   for (const b of $('ranges').querySelectorAll('button[data-range]')) {
     b.setAttribute('aria-pressed', String(!isCustom() && b.dataset.range === state.range));
   }

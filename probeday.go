@@ -419,7 +419,7 @@ func (s *Store) probesLocked(ctx context.Context, day string, whole bool) *probe
 	}
 	size := regularSize(s.path(day))
 	s.probing, s.probeBuf = day, nil // events that arrive from here on
-	dropped := s.Dropped
+	dropped, cut := s.Dropped, s.cut
 	s.mu.Unlock()
 
 	d = s.countProbes(ctx, day, size, prev, before, len(unwritten) == 0)
@@ -443,7 +443,7 @@ func (s *Store) probesLocked(ctx context.Context, day string, whole bool) *probe
 		d.add(&arrived[i])
 	}
 	d.used = time.Now().UnixMilli()
-	if s.Dropped == dropped { // else lines counted here were given up: count again next time
+	if s.Dropped == dropped && (s.cut == cut || day >= s.cut) { // else lines counted here were given up or deleted: count again next time
 		s.probeDays[day] = d
 	}
 	return d.snapshot()

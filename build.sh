@@ -14,10 +14,11 @@ IMAGE=${IMAGE:-golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67f
 run() { docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false "$@"; }
 if [ "${1:-}" = "fuzz" ]; then
   # A failing input is written to testdata/fuzz/, where `go test` then repeats it.
+  # Making inputs smaller is kept short: by default it may take a minute each, and nothing new is tried meanwhile.
   # One container for all of them, so the tests are compiled once.
   targets=$(grep -ho '^func Fuzz[A-Za-z0-9_]*' ./*_test.go | cut -c6- | tr '\n' ' ')
   run -e FUZZ_TARGETS="$targets" -e FUZZTIME="${FUZZTIME:-30s}" "$IMAGE" sh -c \
-    'for t in $FUZZ_TARGETS; do go test -run "^\$" -fuzz "^$t\$" -fuzztime "$FUZZTIME" . || exit 1; done'
+    'for t in $FUZZ_TARGETS; do go test -run "^\$" -fuzz "^$t\$" -fuzztime "$FUZZTIME" -fuzzminimizetime 10x . || exit 1; done'
   exit 0
 fi
 run "$IMAGE" sh -c 'test -z "$(gofmt -l .)" || { echo "gofmt needed:"; gofmt -l .; exit 1; }; go vet ./... && go test ./...'

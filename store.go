@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -417,6 +418,7 @@ type Store struct {
 	fileFrom int64  // first millisecond of fileDay
 	fileSize int64  // bytes in the file of fileDay, counting buf
 	buf      []byte // lines of fileDay not yet written
+	cut      string // the first day that Prune left
 	marks    []mark // for the file of fileDay
 	lastMark int64
 	retryAt  int64               // after a failed write, Add does not try again before this
@@ -751,8 +753,13 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 	cut := now.UTC().AddDate(0, 0, -retentionDays).Format(dayFmt)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cut = cut
+	if s.fileDay < cut {
+		s.closeFile() // the next request opens the file of its own day
+		s.fileDay = ""
+	}
 	for _, d := range s.days() {
-		if d < cut && d != s.fileDay {
+		if d < cut {
 			os.Remove(s.path(d))
 			os.Remove(s.savedPath(d))
 			os.Remove(s.probesPath(d))
@@ -761,6 +768,13 @@ func (s *Store) Prune(retentionDays int, now time.Time) {
 			delete(s.probeDays, d)
 			s.forgetDay(d)
 		}
+	}
+	// and the requests in memory, which most views are answered from
+	from := dayStart(cut)
+	if keep := slices.DeleteFunc(s.ringCopy(), func(e *Event) bool { return e.T < from }); len(keep) < s.n {
+		clear(s.ring)
+		s.n = copy(s.ring, keep)
+		s.head = s.n % ringSize
 	}
 	// saved totals whose events file is gone, and what a save that was cut
 	// short left behind (one still being written is younger than that)
@@ -812,7 +826,7 @@ func (s *Store) ensureDay(day string) {
 	size := regularSize(s.path(day))
 	var buf []Event
 	s.loading[day] = &buf
-	dropped := s.Dropped
+	dropped, cut := s.Dropped, s.cut
 	s.mu.Unlock()
 
 	// What is saved is what the file holds, so not while lines wait unwritten.
@@ -832,8 +846,8 @@ func (s *Store) ensureDay(day string) {
 	}
 	delete(s.loading, day)
 	s.forgetDay(day)
-	if s.Dropped != dropped {
-		return // lines counted here were given up meanwhile: the next query counts again
+	if s.Dropped != dropped || s.cut != cut && day < s.cut {
+		return // lines counted here were given up or deleted meanwhile: the next query counts again
 	}
 	for h, a := range built {
 		s.hours[h] = a

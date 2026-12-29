@@ -40,8 +40,7 @@ type Config struct {
 	Warn string `json:"-"`
 }
 
-// BanSettings are the settings of the ban. The page can change them while the
-// plugin runs (see settings.go), all but the sites.
+// BanSettings are the settings of the ban.
 type BanSettings struct {
 	AutoBan      bool     `json:"auto_ban"`       // refuse addresses that send probes; default true
 	BanProbes    int      `json:"ban_probes"`     // this many different ones; default 3
@@ -50,15 +49,16 @@ type BanSettings struct {
 	BanSkipHosts []string `json:"ban_skip_hosts"` // sites where nobody is refused
 }
 
-// banLimit is what a number of the ban usually is, and the most it can be.
-type banLimit struct{ usual, max int }
+// numLimit is what a number usually is, and the most it can be.
+type numLimit struct{ usual, max int }
 
 var (
-	banN, banMin, banH = banLimit{3, 20}, banLimit{10, 60}, banLimit{24, 7 * 24}
+	keepDays           = numLimit{90, 3650} // on the page; config.json may say more
+	banN, banMin, banH = numLimit{3, 20}, numLimit{10, 60}, numLimit{24, 7 * 24}
 	usualBan           = BanSettings{AutoBan: true, BanProbes: banN.usual, BanMinutes: banMin.usual, BanHours: banH.usual}
 )
 
-func (l banLimit) bad(setting string, n int) string {
+func (l numLimit) bad(setting string, n int) string {
 	if n >= 1 && n <= l.max {
 		return ""
 	}
@@ -75,10 +75,19 @@ func (s *BanSettings) read(b []byte) string {
 			wrong = fmt.Sprintf("%s: wrong kind of value (%s)", e.Field, e.Value)
 		}
 	}
+	// Nobody can tell what was meant by "no" or 0, so the ban stays off when the
+	// rest is put right.
+	var on struct {
+		AutoBan any `json:"auto_ban"`
+	}
+	json.Unmarshal(b, &on)
+	if _, ok := on.AutoBan.(bool); !ok && on.AutoBan != nil {
+		s.AutoBan = false
+	}
 	for _, n := range []struct {
 		setting string
 		at      *int
-		banLimit
+		numLimit
 	}{{"ban_probes", &s.BanProbes, banN}, {"ban_minutes", &s.BanMinutes, banMin}, {"ban_hours", &s.BanHours, banH}} {
 		if bad := n.bad(n.setting, *n.at); bad != "" {
 			wrong, *n.at = cmp.Or(wrong, bad), n.usual
@@ -112,7 +121,7 @@ func loadConfig(dir string) Config {
 func parseConfig(dir string, b []byte, err error) Config {
 	c := Config{
 		LogDir: filepath.Join(dir, "..", "..", "log"), LogPrefix: "zr",
-		DataDir: filepath.Join(dir, "data"), RetentionDays: 90,
+		DataDir: filepath.Join(dir, "data"), RetentionDays: keepDays.usual,
 		StoreQuery: true, Backfill: true, CityUpdate: true, BanSettings: usualBan,
 	}
 	switch {
@@ -137,7 +146,7 @@ func parseConfig(dir string, b []byte, err error) Config {
 		c.Err = err.Error()
 	}
 	if c.RetentionDays < 1 {
-		c.RetentionDays = 90
+		c.RetentionDays = keepDays.usual
 	}
 	if c.LogPrefix == "" {
 		c.LogPrefix = "zr"

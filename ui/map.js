@@ -1,6 +1,6 @@
 'use strict';
 // The world map. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, banned.js, settings.js, app.js (see index.html) and share their top-level names.
 // ---------- world map: shading by country, a dot per city, a ring for each new request ----------
 let world = null;
 // Country codes are used as keys, so these maps have no prototype: a code such

@@ -1,14 +1,13 @@
 'use strict';
 // The tiles of key figures and the chart of requests over time. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, banned.js, settings.js, app.js (see index.html) and share their top-level names.
 // ---------- tiles ----------
 function pct(n, total) { return total ? (100 * n / total).toFixed(n * 10 < total && n ? 1 : 0) + '%' : '0%'; }
 function renderTiles(d) {
   const t = d.total;
   const tiles = [];
   if (!isCustom() && state.shift === 0) {
-    tiles.push(['Active visitors', nf.format(d.active_ips_5m), 'client IPs, last 5 minutes']);
-    tiles.push(['Requests per minute', nf.format(d.req_last_min), 'last 60 seconds']);
+    tiles.push(['Visitors, last 5 minutes', nf.format(d.active_ips_5m), count(d.req_last_min, 'request') + ' in the last minute']);
   }
   tiles.push(['Requests', nf.format(t), periodName()]);
   // past the server's limit the rest are counted together, so the figure is a floor
@@ -16,8 +15,7 @@ function renderTiles(d) {
   tiles.push(['Blocked by Zoraxy', nf.format(d.out[3]), pct(d.out[3], t) + ' of requests']);
   tiles.push(['Errors', nf.format(d.out[1] + d.out[2]), nf.format(d.out[1]) + ' 4xx, ' + nf.format(d.out[2]) + ' 5xx']);
   tiles.push(['Bots and tools', pct(d.bots, t), nf.format(d.bots) + ' requests']);
-  $('tiles').replaceChildren(...tiles.map(([k, v, s]) =>
-    el('div', { class: 'tile' }, el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }), el('div', { class: 's', text: s }))));
+  fillTiles('tiles', tiles);
 }
 function periodName() { return isCustom() || state.shift ? 'selected period' : RANGE_LABEL[state.range].toLowerCase().replace(/^(day|week|month)$/, 'last $1'); }
 

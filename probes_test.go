@@ -288,7 +288,7 @@ func TestProbeInAQueryThatIsNotStored(t *testing.T) {
 		{true, "/?token=abc&q=1", "", ""},
 	} {
 		p, st := newTestPipe(t)
-		p.cfg.StoreQuery = c.keep
+		p.Set(Config{StoreQuery: c.keep, RetentionDays: 90})
 		e := record(t, p, st, "198.51.100.1", c.uri, nil)
 		if e.Probe != c.field || ruleOf(&e) != c.rule {
 			t.Errorf("store_query %v, %s: stored %q and counted as %q, want %q and %q", c.keep, c.uri, e.Probe, ruleOf(&e), c.field, c.rule)

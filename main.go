@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	version     = "2.1.0"
+	version     = "2.2.0"
 	pluginID    = "local.zoraxy.trafficanalytics"
 	projectURL  = "https://github.com/nycoagung/zoraxy-analytics"
 	sniffPath   = "/d_sniff"
@@ -36,7 +36,7 @@ func verPart(i int) int {
 func logf(format string, a ...any) { fmt.Printf("[analytics] "+format+"\n", a...) }
 
 type App struct {
-	cfg           Config // of the start; the ban has its own copy of its settings, see settings.go
+	cfg           Config // of the start; Pipeline.config has those in force
 	dir           string // where config.json is
 	geo           *GeoDB
 	city          *CityDB
@@ -88,6 +88,7 @@ func main() {
 	app.pipe = NewPipeline(cfg, app.geo, app.city, store)
 	app.pipe.bans.Open(app.zoraxyVersion)
 	app.tail = NewTailer(cfg, app.pipe.OnLogLine)
+	app.tail.minT = app.oldest
 
 	srv := &http.Server{
 		Addr: "127.0.0.1:" + strconv.Itoa(rt.Port), Handler: app.routes(),
@@ -98,9 +99,7 @@ func main() {
 	loopDone := make(chan struct{})
 	go func() { app.loop(ctx); close(loopDone) }()
 	go store.Maintain(ctx)
-	if cfg.CityUpdate {
-		go app.city.Run(ctx)
-	}
+	go app.city.Run(ctx, app.wantsCity)
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
@@ -141,10 +140,28 @@ func (a *App) checkpoint() {
 	a.mu.Unlock()
 }
 
+// prune deletes the requests that are too old. With a config.json that cannot
+// be read it is not known how many days the owner wants to keep.
+func (a *App) prune(now time.Time) {
+	if a.cfg.Err == "" {
+		a.store.Prune(a.pipe.config().RetentionDays, now)
+	}
+}
+
+// oldest is the time from which old log lines are taken in. The page may change
+// it while they are being read.
+func (a *App) oldest() int64 {
+	return time.Now().AddDate(0, 0, -a.pipe.config().RetentionDays).UnixMilli()
+}
+
+// wantsCity: whoever switched the download off in a config.json that cannot be
+// read should not get it.
+func (a *App) wantsCity() bool { return a.cfg.Err == "" && a.pipe.config().CityUpdate }
+
 func (a *App) loop(ctx context.Context) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	a.store.Prune(a.cfg.RetentionDays, time.Now())
+	a.prune(time.Now())
 	lastSweep, lastPrune := time.Now(), time.Now()
 	for {
 		// With a config.json that cannot be used nothing is read, so the
@@ -168,7 +185,7 @@ func (a *App) loop(ctx context.Context) {
 				lastSweep = now
 			}
 			if now.Sub(lastPrune) > time.Hour {
-				a.store.Prune(a.cfg.RetentionDays, now)
+				a.prune(now)
 				lastPrune = now
 			}
 		}

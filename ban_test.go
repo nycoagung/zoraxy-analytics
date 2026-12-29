@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -506,8 +508,8 @@ func TestBanList(t *testing.T) {
 		b.Last != now.Add(3*time.Second).UnixMilli() || b.Asked != "www.example.com/" || b.Person {
 		t.Errorf("%+v", b)
 	}
-	if want := []banCause{{"www.example.com", "/.env", probeByID["env"].name}, {"www.example.com", "/.git/config", probeByID["vcs"].name},
-		{"www.example.com", "/.aws/credentials", probeByID["keys"].name}}; !reflect.DeepEqual(b.Why, want) {
+	if want := []banCause{{"www.example.com", "/.env", probeByID["env"].name, probeByID["env"].kind}, {"www.example.com", "/.git/config", probeByID["vcs"].name, probeByID["vcs"].kind},
+		{"www.example.com", "/.aws/credentials", probeByID["keys"].name, probeByID["keys"].kind}}; !reflect.DeepEqual(b.Why, want) {
 		t.Errorf("why: %+v", b.Why)
 	}
 }
@@ -636,7 +638,7 @@ func TestBansSurviveARestart(t *testing.T) {
 // few seconds, not each time.
 func TestBansAreNotSavedAllTheTime(t *testing.T) {
 	p, now := banPipe(t), time.Now()
-	file := filepath.Join(p.cfg.DataDir, "bans.json")
+	file := filepath.Join(p.config().DataDir, "bans.json")
 	saved := func() int {
 		b, _ := os.ReadFile(file)
 		return strings.Count(string(b), `"ip"`)
@@ -709,7 +711,7 @@ func TestBansWithMaskedAddresses(t *testing.T) {
 		t.Error("the neighbour is banned too")
 	}
 	p.bans.Save(true)
-	if _, err := os.Stat(filepath.Join(p.cfg.DataDir, "bans.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(p.config().DataDir, "bans.json")); !os.IsNotExist(err) {
 		t.Error("full addresses were stored")
 	}
 	l := p.bans.List()
@@ -805,6 +807,11 @@ func TestBanSettings(t *testing.T) {
 	for _, s := range []string{`{"ban_skip_hosts": ["https://free.example.com"]}`, `{"ban_skip_hosts": "free.example.com"}`, `{"auto_ban": "no"}`} {
 		if c := load(s); c.Err != "" || !strings.Contains(c.BanErr, strings.Split(s, `"`)[1]) {
 			t.Errorf("%s: %q %q", s, c.Err, c.BanErr)
+		}
+	}
+	for s, on := range map[string]bool{`{"auto_ban": "false"}`: false, `{"auto_ban": 0, "ban_hours": 200}`: false, `{"ban_hours": "x", "auto_ban": "yes"}`: false, `{"auto_ban": null, "ban_hours": 200}`: true, `{"ban_hours": 200}`: true} {
+		if c := load(s); c.BanErr == "" || c.AutoBan != on { // whoever wrote that may well have wanted it off
+			t.Errorf("%s: %+v", s, c)
 		}
 	}
 	if c := load(`{"ban_hour": 48, "ban_hours": 200}`); !strings.Contains(c.Warn, "ban_hour") || c.BanErr == "" {
@@ -977,7 +984,7 @@ func TestPreviewIsWhatTheBanDoes(t *testing.T) {
 			}
 		}
 	}
-	q := probeQuery{from: start.UnixMilli(), to: at.UnixMilli() + 1, banRule: on.cfg.banRule(), safe: on.bans.safe}
+	q := probeQuery{from: start.UnixMilli(), to: at.UnixMilli() + 1, banRule: on.config().banRule(), safe: on.bans.never()}
 	r := off.store.Probes(t.Context(), q)
 	if n := on.bans.List().N; r.Ban.Addresses != n || n < 20 {
 		t.Errorf("the preview bans %d addresses, the ban %d", r.Ban.Addresses, n)
@@ -998,7 +1005,7 @@ func TestLongPathsAreToldApartAsFarAsTheyAreKept(t *testing.T) {
 	for _, end := range []string{"/.env", "/.git/config", "/.aws/credentials", "/.npmrc"} {
 		answer(t, p, now, "203.0.113.5", long+end, 404)
 	}
-	r := p.store.Probes(t.Context(), probeQuery{from: now.UnixMilli(), to: now.UnixMilli() + 1, banRule: p.cfg.banRule()})
+	r := p.store.Probes(t.Context(), probeQuery{from: now.UnixMilli(), to: now.UnixMilli() + 1, banRule: p.config().banRule()})
 	if p.bans.List().N != 0 || r.Probes != 4 || r.Ban.Addresses != 0 {
 		t.Errorf("%d bans, %+v", p.bans.List().N, r.Ban)
 	}
@@ -1055,5 +1062,128 @@ func BenchmarkRefuses(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		p.Refuses(calls[i%len(calls)])
+	}
+}
+
+// What the page says above the list is about all bans, and it has a word for each cause.
+func TestBanListSums(t *testing.T) {
+	p, now := banPipe(t), time.Now()
+	banIt(t, p, now.Add(-time.Hour), "203.0.113.5")
+	banIt(t, p, now, "203.0.113.6")
+	for i := 0; i < 4; i++ {
+		ask(t, p, now, "203.0.113.6", "www.example.com/")
+	}
+	l := p.bans.List()
+	if l.N != 2 || p.bans.count() != 2 || l.Refused != 6 || l.Next != now.Add(23*time.Hour).UnixMilli() {
+		t.Errorf("%d bans, %d refused, the next ends %s", l.N, l.Refused, time.UnixMilli(l.Next))
+	}
+	for _, r := range l.Bans {
+		for _, w := range r.Why {
+			if !slices.Contains(probeKinds, w.Kind) {
+				t.Errorf("%s%s is of the kind %q", w.Host, w.Path, w.Kind)
+			}
+		}
+	}
+	for i := 0; i < banRows; i++ {
+		banIt(t, p, now, fmt.Sprintf("198.51.100.%d", 1+i))
+	}
+	l = p.bans.List()
+	if l.find(url.Values{}); len(l.Bans) != banRows || l.Fit != banRows+2 || l.N != banRows+2 || l.Refused != banRows+6 || l.Next != now.Add(23*time.Hour).UnixMilli() {
+		t.Errorf("%d of %d bans, %d refused", len(l.Bans), l.N, l.Refused)
+	}
+}
+
+// Any ban can be found, also when there are more than the page shows: a mark on the Suspicious page leads there.
+func TestFindABan(t *testing.T) {
+	a, call := settingsApp(t, `{}`)
+	now := time.Now()
+	banIt(t, a.pipe, now.Add(-time.Hour), "2001:db8:1::7")
+	banIt(t, a.pipe, now.Add(-time.Hour), "203.0.113.5")
+	a.pipe.bans.bans[netip.MustParseAddr("203.0.113.5")].CC = "AU"
+	a.pipe.bans.bans[netip.MustParseAddr("203.0.113.5")].Why = []banCause{{Host: "Shop.example.com", Path: "/Backup.sql", Name: "a copy of a database"}} // from an older version
+	for i := 0; i < banRows+50; i++ {
+		banIt(t, a.pipe, now, fmt.Sprintf("198.51.100.%d", 1+i))
+	}
+	found := func(query string) string {
+		var got struct {
+			N, Fit int
+			Bans   []struct{ IP string }
+		}
+		if w := call("GET", "bans?"+query, ""); json.Unmarshal(w.Body.Bytes(), &got) != nil || got.N != banRows+52 {
+			t.Fatalf("%s: %d %s", query, w.Code, w.Body)
+		}
+		if len(got.Bans) > 3 {
+			return fmt.Sprint(len(got.Bans), " of ", got.Fit)
+		}
+		var ips []string
+		for _, b := range got.Bans {
+			ips = append(ips, b.IP)
+		}
+		return strings.Join(ips, " ")
+	}
+	for query, want := range map[string]string{
+		"": "200 of 252", "find=": "200 of 252", "find=198.51.100.24": "11 of 11", "find=.ENV": "200 of 251",
+		"find=203.0.113.5": "203.0.113.5", "find=+203.0.113+": "203.0.113.5", "find=::ffff:203.0.113.5": "203.0.113.5",
+		"find=2001:db8:1::7": "2001:db8:1::7", "find=2001:0DB8:0001::0007": "2001:db8:1::7", "find=2001:db8:1:0:0:0:0:7": "2001:db8:1::7", "find=2001:DB8": "2001:db8:1::7",
+		"find=shop.EXAMPLE.com/backup": "203.0.113.5", "find=copy+of": "203.0.113.5", "find=nothing": "", "find=203.0.113.6": "",
+		"find=austr&cc=AT,AU": "203.0.113.5", "find=unknown&cc=": "200 of 251", "find=sec&kind=secret": "200 of 251", "find=zzz&cc=AT&kind=wp": "",
+	} {
+		if got := found(query); got != want {
+			t.Errorf("%s: %q, want %q", query, got, want)
+		}
+	}
+	call("POST", "settings", `{"mask_ips":true}`)
+	for query, want := range map[string]string{
+		"find=2001:db8:1:2::9": "2001:db8:1::/48", "find=203.0.113.77": "203.0.113.0/24", "find=203.0.113.0/24": "203.0.113.0/24", "find=2001:db8:2::9": "", "find=192.0.2.5": "",
+	} {
+		if got := found(query); got != want {
+			t.Errorf("mask_ips, %s: %q, want %q", query, got, want)
+		}
+	}
+}
+
+// The Suspicious view marks who is banned now, also when only networks are shown.
+func TestSuspiciousRowsSayWhoIsBanned(t *testing.T) {
+	a, call := settingsApp(t, `{}`)
+	now := time.Now()
+	banIt(t, a.pipe, now, "203.0.113.5")
+	marked := func() (out []string) {
+		var got struct {
+			Rows []struct{ IP, Ban string }
+		}
+		json.Unmarshal(call("GET", "probes?range=1h", "").Body.Bytes(), &got)
+		if len(got.Rows) < 2 {
+			t.Fatalf("%+v", got)
+		}
+		for _, r := range got.Rows {
+			if r.Ban != "" {
+				out = append(out, r.IP+" as "+r.Ban)
+			}
+		}
+		return out
+	}
+	for _, ip := range []string{"203.0.113.5", "198.51.100.7"} {
+		answer(t, a.pipe, now, ip, "www.example.com/.env.bak", 404)
+	}
+	banIt(t, a.pipe, now.Add(-25*time.Hour), "198.51.100.7") // over, not yet swept away
+	if m := marked(); !reflect.DeepEqual(m, []string{"203.0.113.5 as 203.0.113.5"}) {
+		t.Errorf("marked: %v", m)
+	}
+	a.pipe.bans.sweep(now.UnixMilli())
+	if s := call("GET", "status", "").Body.String(); !strings.Contains(s, `"banned":1,`) {
+		t.Errorf("the status says %s", s)
+	}
+	call("POST", "settings", `{"mask_ips":true}`)
+	for _, ip := range []string{"203.0.113.5", "198.51.100.7"} {
+		answer(t, a.pipe, now, ip, "www.example.com/.env.bak", 404)
+	}
+	m := marked()
+	slices.Sort(m)
+	if !reflect.DeepEqual(m, []string{"203.0.113.0/24 as 203.0.113.0/24", "203.0.113.5 as 203.0.113.0/24"}) { // one is from before
+		t.Errorf("marked with mask_ips: %v", m)
+	}
+	a.pipe.bans.Lift("203.0.113.5")
+	if m := marked(); len(m) != 0 {
+		t.Errorf("marked after the ban: %v", m)
 	}
 }

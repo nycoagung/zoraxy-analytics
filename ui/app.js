@@ -1,6 +1,6 @@
 'use strict';
 // The status line, the refresh loop and the start of the page. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, banned.js, settings.js, app.js (see index.html) and share their top-level names.
 // ---------- status line ----------
 function bytes(n) {
   const u = ['B', 'KB', 'MB', 'GB'];
@@ -13,6 +13,7 @@ async function loadStatus() {
     const s = await getJSON('api/status');
     const p = s.pipeline;
     keptDays = s.config.retention_days || 0;
+    showBanned(s.banned);
     const parts = ['Plugin ' + s.version + (s.zoraxy ? ' on Zoraxy ' + s.zoraxy : ''),
       nf.format(p.log_lines) + ' log lines read', nf.format(p.sniffs - p.copies) + ' requests seen with headers',
       s.store.days + ' days stored (' + bytes(s.store.bytes) + '), kept ' + s.config.retention_days + ' days'];
@@ -24,14 +25,14 @@ async function loadStatus() {
     const notes = [];
     if (s.config.error) notes.push('Nothing is being recorded: config.json in the plugin folder cannot be read (' + s.config.error + '). Fix the file, then restart the plugin.');
     else if (s.config.warning) notes.push('config.json in the plugin folder: ' + s.config.warning + '. That setting is ignored; check its spelling.');
-    if (!s.config.error && s.config.ban_error) notes.push('The ban is off, because a setting in config.json in the plugin folder cannot be used (' + s.config.ban_error + '). Correct it there and restart the plugin' + (numberWrong(s.config.ban_error) ? ', or set the numbers here, under Suspicious.' : '.'));
+    if (!s.config.error && s.config.ban_error) notes.push('The ban is off, because a setting in config.json in the plugin folder cannot be used (' + s.config.ban_error + '). Put it right under Settings.');
     if (p.untrusted_proxy > 0) notes.push('Some requests come through a proxy that Zoraxy trusts but this plugin does not, so they show the proxy address. Add that proxy to "trusted_proxies" in config.json in the plugin folder, then restart the plugin.');
     if (!s.config.error && !s.log.found) notes.push('The Zoraxy access log was not found in ' + s.log.dir + (s.log.error ? ' (' + s.log.error + ')' : '') + '. Set "log_dir" in config.json in the plugin folder, then restart the plugin.');
     if (s.log.catching_up) notes.push('Reading older log files. History is still filling in.');
     if (s.store.last_error) notes.push('Storage error: ' + s.store.last_error);
     if (!c.loaded && c.downloading) notes.push('Downloading the city database (about 65 MB). Cities and exact map positions appear for requests recorded after it has loaded.');
     else if (!c.loaded && c.error) notes.push('The city database could not be downloaded (' + c.error + '). The plugin tries again by itself; until then there are no cities and map points sit in the middle of the country.');
-    else if (!c.loaded && s.config.city_update === false) notes.push('No city database: downloads are switched off ("city_update" in config.json) and there is no .mmdb file in the plugin\'s geo folder.');
+    else if (!c.loaded && s.config.city_update === false) notes.push('No city database: downloads are switched off (see Settings) and there is no .mmdb file in the plugin\'s geo folder.');
     if (s.log.found && p.sniffs === 0) notes.push('Only the access log is being read. To also get referrer, protocol, ports, language and the real visitor IP behind Cloudflare, add a tag to your HTTP proxy rules and assign this plugin to that tag (Plugins → Traffic Analytics).');
     else if (p.hidden_client > 0 && p.joined === 0) notes.push('Some requests show the proxy address instead of the visitor. Assign this plugin to the tag of those hosts to see the real client IP.');
     const n = $('notice');
@@ -48,6 +49,7 @@ function draw(name, fn, d) {
 let busy = false;
 let again = false; // a refresh was asked for while one was running
 async function refresh() {
+  if (!hasPeriod()) return;
   if (busy) { again = true; return; }
   busy = true;
   const gen = state.gen;
@@ -55,7 +57,7 @@ async function refresh() {
     const open = Object.keys(state.expanded);
     const traffic = state.view === 'traffic';
     if (!traffic && shownGen !== gen) waitForProbes(gen);
-    const d = await (traffic ? api('summary', open.length ? { expand: open.join(',') } : null) : api('probes', probeParams()));
+    const d = await (traffic ? api('summary', open.length ? { expand: open.join(',') } : null) : api('probes'));
     if (gen !== state.gen) return; // the view changed meanwhile: do not draw the old one
     lastSummary = d;
     shownGen = gen;
@@ -68,14 +70,10 @@ async function refresh() {
       draw('cards', renderCards, d);
       draw('map', renderMap, d);
     } else draw('probes', renderProbes, d);
-    $('live').className = 'live on';
-    setText($('liveText'), isOver() ? 'history' : 'live');
+    online(true);
     renderPaging(); // a chosen period that was still going on may have ended
   } catch (e) {
-    if (gen === state.gen) { // not a request that was ended because the view changed
-      $('live').className = 'live off';
-      setText($('liveText'), 'not connected');
-    }
+    if (gen === state.gen) online(false); // not a request that was ended because the view changed
   } finally {
     busy = false;
     if (again || gen !== state.gen) { again = false; refresh(); }
@@ -90,6 +88,8 @@ function init() {
   initFeed();
   initDates();
   initProbes();
+  initBanned();
+  initSettings();
   $('ranges').addEventListener('click', (ev) => {
     const r = ev.target.dataset.range;
     if (!r) return;
@@ -131,18 +131,18 @@ function init() {
   const away = () => document.hidden || window.innerWidth === 0;
   // back on the page: show the present at once, not at the next tick
   const back = () => {
-    loadStatus(); loadBans();
+    loadStatus(); loadView();
     if (!isOver()) { refresh(); loadFeed(); }
   };
   document.addEventListener('visibilitychange', () => { if (!away()) back(); });
-  refresh(); loadFeed(); loadStatus(); loadBans(); loadWorld();
+  refresh(); loadFeed(); loadStatus(); loadView(); loadWorld();
   setInterval(() => { if (isLive() && !away()) loadFeed(); }, FEED_EVERY);
   let ticks = 0, wasAway = false;
   setInterval(() => {
     if (away()) { wasAway = true; return; }
     if (wasAway) { wasAway = false; back(); return; } // a frame gets no event when it is shown again
     if (feedFailed) loadFeed(); // also for a past period, which is otherwise not asked about again
-    if (isOver()) return; // a past period does not change
+    if (!hasPeriod() || isOver()) return; // a past period does not change
     // With a filter the Suspicious view is read from the files, a day and more of them: not every few seconds.
     const slow = state.view === 'suspicious' && isFiltered();
     if (isLive() && !slow) refresh();
@@ -150,6 +150,6 @@ function init() {
     else if (++ticks % SLOW_TICKS === 0) { refresh(); loadFeed(); } // the others: twice a minute
   }, SUMMARY_EVERY);
   setInterval(() => { if (!away()) loadStatus(); }, STATUS_EVERY);
-  setInterval(() => { if (!away()) loadBans(); }, BANS_EVERY);
+  setInterval(() => { if (!away()) loadView(); }, VIEW_EVERY);
 }
 init();

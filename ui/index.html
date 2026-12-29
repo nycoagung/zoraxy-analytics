@@ -8,15 +8,18 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header class="bar">
-  <div class="title">
-    <h1>Traffic Analytics</h1>
-    <span id="live" class="live" role="status" title="Connection to the plugin"><i></i><span id="liveText">connecting</span></span>
-    <div class="seg" id="views" role="group" aria-label="View">
-      <button data-view="traffic">Traffic</button>
-      <button data-view="suspicious" title="Who is looking for weaknesses">Suspicious</button>
-    </div>
-  </div>
+<header class="title">
+  <h1>Traffic Analytics</h1>
+  <span id="live" class="live" role="status" title="Connection to the plugin"><i></i><span id="liveText">connecting</span></span>
+</header>
+<nav class="tabs" id="views" aria-label="Pages">
+  <button data-view="traffic">Traffic</button>
+  <button data-view="suspicious">Suspicious</button>
+  <button data-view="banned">Banned <span id="nBanned" class="pill" hidden></span></button>
+  <button data-view="settings">Settings <span id="nUnsaved" class="pill warn" hidden>not saved</span></button>
+</nav>
+<div id="periodBar">
+<div class="bar">
   <div class="controls">
     <div class="seg" id="ranges" role="group" aria-label="Time range">
       <button data-range="30m">Realtime</button>
@@ -30,10 +33,12 @@
       <button id="prev" title="Earlier period" aria-label="Earlier period">&#9664;</button>
       <button id="next" title="Later period" aria-label="Later period">&#9654;</button>
     </div>
+  </div>
+  <div class="controls">
     <input id="search" type="search" placeholder="Search host, path, IP, user agent" aria-label="Search">
     <a id="export" class="btn" href="api/export.csv" download>Export CSV</a>
   </div>
-</header>
+</div>
 <div id="datesForm" class="dates" role="form" aria-label="Date range" hidden>
   <label>From <input type="date" id="dFrom" required></label>
   <label>to <input type="date" id="dTo" required></label>
@@ -44,6 +49,7 @@
 <div class="sub">
   <span id="period" class="period"></span>
   <span id="chips" class="chips"></span>
+</div>
 </div>
 <div id="frameNote" class="notice" role="status" hidden></div>
 <div id="notice" class="notice" role="status" hidden></div>
@@ -81,6 +87,10 @@
 </section>
 
 <section class="grid" id="cards" aria-label="Breakdowns"></section>
+<details id="moreCards" class="fold">
+  <summary>15 more breakdowns: cities, referrers, devices, bots, Zoraxy rule and others</summary>
+  <section class="grid" id="cards2" aria-label="More breakdowns"></section>
+</details>
 
 <section class="panel">
   <div class="panelhead">
@@ -90,7 +100,7 @@
     </div>
   </div>
   <div class="tablewrap">
-    <table id="feed" aria-labelledby="feedTitle">
+    <table id="feed" class="short" aria-labelledby="feedTitle">
       <thead><tr>
         <th>Time</th><th>Country</th><th>Client IP</th><th>Host</th><th>Method</th><th>Path</th>
         <th class="num">Status</th><th>Device</th><th>Client</th><th>Referrer</th><th>Rule</th>
@@ -99,102 +109,177 @@
     </table>
     <p id="feedEmpty" class="empty" hidden>No requests in this period.</p>
   </div>
+  <button id="feedMore" class="more" aria-expanded="false" aria-controls="feed" hidden></button>
 </section>
 </div>
 
 <div id="suspicious" hidden>
-<div id="pAnswers" hidden>
+<p id="pWait" class="empty">Reading the stored requests. After an update, a long period can take a minute the first time.</p>
+<div id="pBody" hidden>
 <section class="panel alarm" id="pLookPanel" hidden>
   <h2 id="pLookTitle"></h2>
-  <p class="say">These probes asked for something no site should give away, and got a success status (2xx). That is not proof
-    of a leak: Zoraxy's log does not say what was sent. Open the path on that site in a private browser window to see what a stranger gets.</p>
+  <p class="say">Somebody asked for something no site should give away, and the site said yes (2xx). That is no proof of a leak.
+    Open the path on that site in a private browser window to see what a stranger gets.</p>
   <div class="tablewrap"><table id="pLook" aria-labelledby="pLookTitle"></table></div>
   <p class="mapnote" id="pLookCut"></p>
 </section>
-<div id="pCalm" class="notice calm" hidden>No probe in this period got an answer that stands out.</div>
-</div>
-<section class="panel" id="pBans" hidden>
-  <h2 id="pBansTitle" tabindex="-1"></h2>
-  <p class="say" id="pBansRule"></p>
-  <div class="ban" id="pSwitch" hidden><button class="btn" id="banSwitch"></button></div>
-  <p id="pBansSaid" role="status"></p>
-  <div class="tablewrap" id="pBanScroll"><table id="pBanList" aria-labelledby="pBansTitle"></table></div>
-  <p class="mapnote" id="pBansCut"></p>
-  <div class="ban" id="pUnban" hidden>
-    <label for="pUnbanIP">One that is not in the list:</label> <input id="pUnbanIP" required maxlength="64" autocomplete="off" spellcheck="false">
-    <button class="btn" id="pUnbanGo">Unban</button>
-  </div>
-</section>
-<p id="pWait" class="empty">Reading the stored requests. After an update, a long period can take a minute the first time.</p>
-<div id="pBody" hidden>
-<details class="panel" id="pPagePanel" hidden>
-  <summary id="pPageTitle"></summary>
-  <p class="say">These sites answered probes for several unrelated programs with a success status, as sites do that send their
-    start page for every address. A 200 for /.env is then most likely that page. It cannot be known for sure: the log does not say how
-    long an answer was, and a real file on such a site would look the same here.</p>
-  <div class="tablewrap"><table id="pPage" aria-labelledby="pPageTitle"></table></div>
-  <p class="mapnote" id="pPageCut"></p>
-</details>
-<details class="panel" id="pUnknownPanel" hidden>
-  <summary id="pUnknownTitle"></summary>
-  <p class="say">Here the success status says nothing. Either the probe was in the query or the user agent, and the page may have
-    ignored it. Or the address answers the same whether it is weak or not: WordPress answers batch calls with 207 also when it is up to date.</p>
-  <div class="tablewrap"><table id="pUnknown" aria-labelledby="pUnknownTitle"></table></div>
-  <p class="mapnote" id="pUnknownCut"></p>
-</details>
+<div id="pCalm" class="notice calm" hidden><b>Nothing to do.</b> No probe in this period got an answer that stands out.</div>
+<div id="pOwnLook" class="notice" hidden><b id="pOwnLookText"></b> Check them too: whoever comes through a server of yours is listed under its address.
+  <button class="linkbtn" id="pOwnShow">Show them</button></div>
 <section class="tiles" id="pTiles" aria-label="Key figures"></section>
 <div id="pNotes" class="notice" hidden></div>
 <section class="panel">
-  <h2 id="pRowsTitle">Suspicious addresses</h2>
+  <h2 id="pRowsTitle">Who is looking for weaknesses</h2>
   <p id="pNone" class="empty"></p>
   <div id="pRowsPart" hidden>
     <div class="tablewrap"><table id="pRows" aria-labelledby="pRowsTitle"></table></div>
     <p class="mapnote" id="pRowsCut"></p>
   </div>
 </section>
-<section class="panel">
-  <h2>What a ban would have done</h2>
-  <p class="say">Try other numbers on the requests of this period. This is a preview: nothing changes until you press
-    "Use these numbers". What the ban now on has refused is counted as if it had got through.
-    It may show more bans than there would be: some probes do not count for the ban, for example those that a web page made a browser
-    send, but the stored requests do not tell which.</p>
-  <div class="ban" role="group" aria-label="The ban to try">
-    <span>Ban an address after</span> <input type="number" id="banN" min="1" step="1" required aria-label="Number of probes">
-    <span>probes within</span> <input type="number" id="banMin" min="1" step="1" required aria-label="Within minutes">
-    <span>minutes, for</span> <input type="number" id="banH" min="1" step="1" required aria-label="For hours"> <span>hours</span>
-    <button class="btn" id="banSave" disabled>Use these numbers</button>
-  </div>
-  <p id="banSaid" role="status"></p>
-  <p class="say" id="pBanDay" hidden>This preview reckons with 24 hours at most, because ordinary requests are kept for only a day after a
-    probe. A longer ban stops more, and can also cost more ordinary requests.</p>
-  <div id="pBanPart">
-  <p id="pBanWait" class="empty" hidden>Reading the stored requests.</p>
-  <div id="pBanFigures">
-  <div class="tiles" id="pBanTiles"></div>
-  <p class="say">Ordinary requests are all those of a banned address that fit no pattern: of people and monitors, but also the
-    harmless part of a scan. The number lost is therefore the highest it can be.</p>
-  <p class="say" id="pBanBlocked" hidden></p>
-  <div id="pOrdinaryPart" hidden>
-    <h2 id="pOrdinaryTitle">Look at these first</h2>
-    <p class="say">These kept coming back, and would lose at least 30 ordinary requests for each probe they sent, both counted from up to
-      a day before the period. That is likely a person, a monitor or an address that several people share. A scanner seldom gets there,
-      even one that also reads the whole site.</p>
-    <div class="tablewrap"><table id="pOrdinary" aria-labelledby="pOrdinaryTitle"></table></div>
-    <p class="mapnote" id="pOrdinaryCut"></p>
-  </div>
-  </div>
-  </div>
-</section>
-<section class="panel">
-  <h2 id="pOwnTitle">Your own addresses</h2>
-  <p class="say" id="pOwnNone">None are set. List your own addresses under "own_ips" in config.json in the plugin folder and restart the
-    plugin. They are then shown here and counted nowhere else on this page.</p>
+<details class="panel" id="pPagePanel" hidden>
+  <summary id="pPageTitle"></summary>
+  <p class="say">These sites say yes to every address, as sites do that send their start page for all of them. A 200 for /.env is then
+    most likely that page. It cannot be known for sure: a real file on such a site would look the same here.</p>
+  <div class="tablewrap"><table id="pPage" aria-labelledby="pPageTitle"></table></div>
+  <p class="mapnote" id="pPageCut"></p>
+</details>
+<details class="panel" id="pUnknownPanel" hidden>
+  <summary id="pUnknownTitle"></summary>
+  <p class="say">Here a yes (2xx) says nothing. The probe was in the query or the user agent, which the page may have ignored, or the
+    address answers the same whether it is weak or not: WordPress answers batch calls with 207 also when it is up to date.</p>
+  <div class="tablewrap"><table id="pUnknown" aria-labelledby="pUnknownTitle"></table></div>
+  <p class="mapnote" id="pUnknownCut"></p>
+</details>
+<details class="panel" id="pOwnPanel">
+  <summary id="pOwnTitle"></summary>
   <div id="pOwnPart" hidden>
     <p class="say">Counted only here, not in the figures above.</p>
     <div class="tablewrap"><table id="pOwn" aria-labelledby="pOwnTitle"></table></div>
   </div>
+  <p class="say">Your own addresses are never banned and never counted as suspicious.
+    <button class="linkbtn" id="pOwnSet">Change them in Settings</button></p>
+</details>
+<details class="panel">
+  <summary>What counts as a probe</summary>
+  <p class="say" id="pList"></p>
+</details>
+</div>
+</div>
+
+<div id="banned" hidden>
+<p id="bWait" class="empty">Reading the list of bans.</p>
+<div id="bBody" hidden>
+<section class="panel strip" id="bState" aria-labelledby="bStateTitle">
+  <div><h2 id="bStateTitle"></h2><p id="bRule"></p></div>
+  <button class="btn" id="bChange">Change in Settings</button>
 </section>
-<p class="mapnote" id="pList"></p>
+<div id="bOn">
+<section class="tiles" id="bTiles" aria-label="Key figures"></section>
+<section class="panel">
+  <div class="panelhead">
+    <h2 id="bListTitle" tabindex="-1">Banned addresses</h2>
+    <input type="search" id="bFind" placeholder="Find an address, site or path" aria-label="Find a ban" autocomplete="off" spellcheck="false">
+  </div>
+  <div id="bSaid" class="said" role="status"></div>
+  <ul class="bans" id="bList" aria-labelledby="bListTitle"></ul>
+  <p id="bNone" class="empty" role="status"></p>
+  <p class="mapnote" id="bCut"></p>
+</section>
+</div>
+</div>
+</div>
+
+<div id="settings" hidden>
+<p id="sWait" class="empty">Reading the settings.</p>
+<div id="sBody" hidden>
+<div id="sBroken" class="notice bad" hidden>Settings cannot be changed here until config.json is repaired and the plugin is restarted.</div>
+<fieldset id="sAll">
+<section class="panel" aria-labelledby="sBanTitle">
+  <h2 id="sBanTitle" tabindex="-1">Automatic ban</h2>
+  <p id="sBanWrong" class="notice bad" hidden></p>
+  <div class="set">
+    <label for="sAutoBan">Refuse addresses that probe your sites<small>On every site whose tag has this plugin. Switched off, everybody is let in again.</small></label>
+    <input type="checkbox" id="sAutoBan" data-set="auto_ban">
+  </div>
+  <div class="set">
+    <div class="line" role="group" aria-label="When an address is banned">
+      <label for="sProbes">Ban after</label> <input type="number" id="sProbes" data-set="ban_probes" aria-label="Ban after: number of different probes" min="1" step="1" required>
+      <label for="sMinutes">different probes within</label> <input type="number" id="sMinutes" data-set="ban_minutes" aria-label="Within: minutes" min="1" step="1" required>
+      <label for="sHours">minutes, for</label> <input type="number" id="sHours" data-set="ban_hours" aria-label="For: hours" min="1" step="1" required> <span>hours</span>
+    </div>
+  </div>
+  <div class="preview" id="sPreview">
+    <p id="sPreviewText" role="status"></p>
+    <div id="sOrdinaryPart" hidden>
+      <h3 id="sOrdinaryTitle">Look at these first: people or monitors?</h3>
+      <div class="tablewrap"><table id="sOrdinary" aria-labelledby="sOrdinaryTitle"></table></div>
+      <p class="mapnote" id="sOrdinaryCut"></p>
+    </div>
+    <details>
+      <summary>How this is worked out</summary>
+      <p class="say">The numbers above are tried on the requests stored in the last 7 days, with the sites and addresses as they are saved.
+        Nothing changes until you press Save. What the ban has refused is counted as if it had got through.</p>
+      <p class="say">Ordinary requests are all those of a banned address that fit no pattern: of people and monitors, but also the
+        harmless part of a scan. The number lost is therefore the highest it can be. The addresses named are those that kept coming back and
+        would lose at least 30 ordinary requests for each probe. A scanner seldom gets there.</p>
+      <p class="say">It may show more bans than there would be: some probes do not count, for example those that a web page made a browser
+        send, but the stored requests do not tell which. It reckons with 24 hours at most, because ordinary requests are kept for only a day
+        after a probe. A longer ban stops more, and can also cost more ordinary requests.</p>
+    </details>
+  </div>
+  <div class="set" data-list="ban_skip_hosts">
+    <div>Sites without the ban<small>Nobody is refused there, and probes there do not count.</small></div>
+  </div>
+</section>
+<section class="panel" aria-labelledby="sWhoTitle">
+  <h2 id="sWhoTitle" tabindex="-1">Your addresses and exceptions</h2>
+  <div class="set" data-list="own_ips">
+    <div>Your own addresses<small>Never banned and never counted as suspicious. For a whole network write 192.0.2.0/24 or 2001:db8:1::/48.</small></div>
+  </div>
+  <div class="set" data-list="ignore_hosts">
+    <div>Sites that are not recorded<small>They are left out everywhere, and nobody is refused there.</small></div>
+  </div>
+  <div class="set" data-list="ignore_ips">
+    <div>Addresses that are not recorded<small>They are left out everywhere, and are never banned.</small></div>
+  </div>
+</section>
+<section class="panel" aria-labelledby="sKeepTitle">
+  <h2 id="sKeepTitle">Privacy and storage</h2>
+  <div class="set">
+    <label for="sDays">Days that requests are kept<small>With fewer days, older requests are deleted when you save.</small></label>
+    <input type="number" id="sDays" data-set="retention_days" min="1" step="1" required>
+  </div>
+  <div class="set">
+    <label for="sQuery">Keep what comes after "?" in an address<small>Passwords and keys in it are masked either way. Requests already stored stay as they are.</small></label>
+    <input type="checkbox" id="sQuery" data-set="store_query">
+  </div>
+  <div class="set">
+    <label for="sMask">Shorten the addresses of visitors<small>Only the network is stored (/24, or /48 for IPv6). Bans then end when the plugin restarts. Requests already stored stay as they are.</small></label>
+    <input type="checkbox" id="sMask" data-set="mask_ips">
+  </div>
+</section>
+<section class="panel" aria-labelledby="sPlaceTitle">
+  <h2 id="sPlaceTitle">Places</h2>
+  <div class="set">
+    <label for="sCity">Download the city database<small>For cities and exact points on the map. About 65 MB from registry.npmjs.org, looked at once a week. Nothing about your visitors is sent.</small></label>
+    <input type="checkbox" id="sCity" data-set="city_update">
+  </div>
+  <div class="set">
+    <label for="sCF">Take the country from Cloudflare<small>For requests that come through Cloudflare. Otherwise the plugin's own database decides.</small></label>
+    <input type="checkbox" id="sCF" data-set="cloudflare_country">
+  </div>
+</section>
+</fieldset>
+<details class="panel">
+  <summary>Only in config.json</summary>
+  <p class="say">A wrong value here stops the recording, or lets visitors pose as somebody else. These are therefore changed in the file, in the
+    plugin's folder, and need a restart of the plugin.</p>
+  <dl class="dl" id="sFixed"></dl>
+</details>
+<div id="sBar" class="savebar" hidden>
+  <span id="sText" role="status"></span>
+  <span class="line"><button class="btn" id="sUndo">Undo</button> <button class="btn main" id="sSave">Save</button></span>
+</div>
 </div>
 </div>
 
@@ -208,6 +293,8 @@
 <script src="map.js"></script>
 <script src="lists.js"></script>
 <script src="probes.js"></script>
+<script src="banned.js"></script>
+<script src="settings.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -200,15 +201,12 @@ func decodeSniff(body []byte) (*sniffed, error) {
 
 // Pipeline joins sniffed requests with access log lines and stores the result.
 type Pipeline struct {
-	cfg     Config
+	now     atomic.Pointer[inForce]
 	geo     *GeoDB
 	city    *CityDB // nil-safe
 	store   *Store
 	trusted []netip.Prefix
 	cf      []netip.Prefix // Cloudflare's own ranges: only these may set CF-* headers
-	ignIP   []netip.Prefix
-	ownIP   []netip.Prefix
-	ignHost map[string]bool
 	bans    *Bans
 
 	mu        sync.Mutex
@@ -273,11 +271,35 @@ func NewPipeline(cfg Config, geo *GeoDB, city *CityDB, st *Store) *Pipeline {
 	if len(tp) == 0 {
 		tp = cloudflareRanges
 	}
-	p := &Pipeline{cfg: cfg, geo: geo, city: city, store: st, trusted: parsePrefixes(tp), cf: parsePrefixes(cloudflareRanges),
-		ignIP: parsePrefixes(cfg.IgnoreIPs), ownIP: parsePrefixes(cfg.OwnIPs), ignHost: hostSet(cfg.IgnoreHosts), pending: map[string][]*sniffed{},
-		hostLogAt: map[string]int64{}, halves: map[string][]half{}}
+	p := &Pipeline{geo: geo, city: city, store: st, trusted: parsePrefixes(tp), cf: parsePrefixes(cloudflareRanges),
+		pending: map[string][]*sniffed{}, hostLogAt: map[string]int64{}, halves: map[string][]half{}}
+	p.now.Store(newInForce(cfg))
 	p.bans = NewBans(cfg, geo, p.trusted)
 	return p
+}
+
+// inForce are the settings at a moment. The page can change them at any time,
+// so whoever needs several of them takes one look.
+type inForce struct {
+	Config
+	ignIP, ownIP []netip.Prefix
+	ignHost      map[string]bool
+}
+
+func newInForce(c Config) *inForce {
+	return &inForce{Config: c, ignIP: parsePrefixes(c.IgnoreIPs), ownIP: parsePrefixes(c.OwnIPs), ignHost: hostSet(c.IgnoreHosts)}
+}
+
+// config returns the settings in force.
+func (p *Pipeline) config() Config { return p.now.Load().Config }
+
+// Set puts other settings in force, but for those that are read only at the
+// start: the folders, the proxies, and whether old log files are read.
+func (p *Pipeline) Set(c Config) {
+	was := p.config()
+	c.LogDir, c.LogPrefix, c.DataDir, c.TrustedProxies, c.Backfill = was.LogDir, was.LogPrefix, was.DataDir, was.TrustedProxies, was.Backfill
+	p.now.Store(newInForce(c))
+	p.bans.Set(c)
 }
 
 // joinKey is the same for a sniffed request and its log line: both sides pass
@@ -580,6 +602,7 @@ func (p *Pipeline) sweep(now time.Time, last bool) {
 }
 
 func (p *Pipeline) finish(e *Event, s *sniffed) {
+	now := p.now.Load()
 	if s != nil {
 		if e.Src == "log" {
 			e.Src = "both"
@@ -600,7 +623,7 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 		}
 		p.mu.Unlock()
 	}
-	if p.ignHost[e.Host] || (len(p.ignIP) > 0 && inPrefixes(p.ignIP, e.IP)) {
+	if now.ignHost[e.Host] || (len(now.ignIP) > 0 && inPrefixes(now.ignIP, e.IP)) {
 		p.mu.Lock()
 		p.Ignored++
 		p.mu.Unlock()
@@ -613,7 +636,7 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 		// e.CC holds Cloudflare's opinion here, when the request came through
 		// Cloudflare. The plugin's own database decides, so that one address has
 		// one country however it arrived; Cloudflare's answer fills the gaps.
-		if db := p.geo.Country(e.IP); db != "" && (e.CC == "" || !p.cfg.CloudflareCountry) {
+		if db := p.geo.Country(e.IP); db != "" && (e.CC == "" || !now.CloudflareCountry) {
 			e.CC = db
 		}
 		// The city is kept only when both databases agree on the country, so a
@@ -625,7 +648,7 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 	u := parseUA(e.UA)
 	e.Dev, e.OS, e.Br, e.Bot = u.Dev, u.OS, u.Br, u.Bot
 	query := e.Query
-	if p.cfg.StoreQuery {
+	if now.StoreQuery {
 		e.Query = maskQuery(query)
 	} else {
 		e.Query = ""
@@ -638,8 +661,8 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 			}
 		}
 	}
-	if p.cfg.MaskIPs {
-		e.Own = len(p.ownIP) > 0 && inPrefixes(p.ownIP, e.IP)
+	if now.MaskIPs {
+		e.Own = len(now.ownIP) > 0 && inPrefixes(now.ownIP, e.IP)
 		e.IP = maskIP(e.IP)
 		e.Peer = maskIP(e.Peer)
 		e.SPort = 0 // with the time, a source port can single out one device behind the prefix

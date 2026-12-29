@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.2.0
+
+- **The page has four tabs: Traffic, Suspicious, Banned and Settings.**
+- **Banned** is a page of its own. Each address has one row: what it was looking
+  for, where, how often it was refused and how long its ban still runs, with
+  **Unban** always in sight. A click on the address shows what led to the ban.
+  You can search all bans, and the tab shows how many there are.
+- **Settings** is new. All everyday settings can be changed there and are in
+  force at once, without a restart: the ban, your own addresses, what is not
+  recorded, the days kept, the two privacy settings, the city database and
+  Cloudflare's country. The page writes them into `config.json`; the rest of the
+  file stays as you wrote it. It asks first when a change would delete stored
+  requests or let banned addresses in again. The folders, the log prefix, the
+  trusted proxies and `backfill` are shown, but changed only in the file.
+- The preview of other numbers for the ban is now under Settings. It always looks
+  at the last 7 days.
+- An address that you add to your own or to the ignored ones is let in again if
+  it was banned. After **Unban** the page offers to do that.
+- Suspicious only shows now, and says first whether there is something to do, also
+  when a probe from one of your own addresses got an answer. An address that is
+  banned has a mark that leads to its ban.
+- Traffic is a third as long: the six lists that matter most come first, the other
+  15 can be opened below them, and so can the requests after the first 50.
+- On a phone the buttons fit the screen and are easier to hit.
+- Fixed: while `config.json` could not be read, the plugin kept the usual 90 days
+  and deleted older requests, also when you had chosen more. Now it deletes
+  nothing until the file is repaired. Nor does it download the city database then.
+
 ## 2.1.0
 
 - **The ban can be set on the page**, under Suspicious, and without a restart.

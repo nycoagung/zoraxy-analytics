@@ -51,6 +51,7 @@ type probeAddr struct {
 	Sites    int            `json:"sites"`
 	Answered int            `json:"answered"` // with 2xx
 	Kinds    map[string]int `json:"kinds"`
+	Ban      string         `json:"ban,omitempty"` // when it is banned now: the address in the list of bans
 }
 
 type probeAnswer struct {
@@ -110,6 +111,7 @@ type banPreview struct {
 
 type ownEntry struct {
 	Entry string         `json:"entry"`
+	IP    string         `json:"ip,omitempty"` // of a single address
 	N     int            `json:"n"`
 	Last  int64          `json:"last"`
 	Look  int            `json:"look"` // of these, answers to look at
@@ -309,7 +311,11 @@ func newProbeView(q probeQuery, sites map[string]*hostAnswers) *probeView {
 		}
 		p, _ := parsePrefix(entry)
 		v.own = append(v.own, p)
-		v.res.Own = append(v.res.Own, ownEntry{Entry: entry, Kinds: map[string]int{}})
+		o := ownEntry{Entry: entry, Kinds: map[string]int{}}
+		if p.IsSingleIP() {
+			o.IP = p.Addr().String()
+		}
+		v.res.Own = append(v.res.Own, o)
 	}
 	return v
 }
@@ -542,7 +548,7 @@ func (v *probeView) addAnswer(d *probeDay, it probeItem, t int64, u *visitor, r 
 
 func (v *probeView) addOwn(d *probeDay, it probeItem, t int64, u *visitor, r *probeRule) {
 	if u.own > len(v.res.Own) {
-		v.res.Own = append(v.res.Own, ownEntry{Entry: u.IP, Kinds: map[string]int{}})
+		v.res.Own = append(v.res.Own, ownEntry{Entry: u.IP, IP: u.IP, Kinds: map[string]int{}})
 	}
 	o := &v.res.Own[u.own-1]
 	o.N++

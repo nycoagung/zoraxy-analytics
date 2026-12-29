@@ -252,7 +252,7 @@ func TestOwnAddressesAreApart(t *testing.T) {
 		t.Errorf("own addresses were counted: %+v", r)
 	}
 	if len(r.Own) != 3 || r.Own[0].Entry != "198.51.100.0/24" || r.Own[0].N != 4 || r.Own[0].Look != 4 || r.Own[1].N != 4 || r.Own[1].Look != 0 ||
-		r.Own[0].Kinds["secret"] != 4 || r.Own[2].Entry != "192.0.2.1" || r.Own[2].N != 0 {
+		r.Own[0].Kinds["secret"] != 4 || r.Own[2].Entry != "192.0.2.1" || r.Own[2].N != 0 || r.Own[2].IP != "192.0.2.1" || r.Own[0].IP != "" {
 		t.Errorf("own addresses: %+v", r.Own)
 	}
 	if r := look(st, 0, 1); r.Addresses != 3 || len(r.Own) != 0 { // not listed: a hacked device at home should show up
@@ -509,7 +509,9 @@ func TestProbesWithoutAnAddress(t *testing.T) {
 
 func TestProbesAPI(t *testing.T) {
 	a, st := testApp(t)
-	a.cfg.OwnIPs, a.cfg.StoreQuery, a.cfg.MaskIPs = []string{"198.51.100.0/24"}, true, false
+	cfg := a.pipe.config()
+	cfg.OwnIPs, cfg.StoreQuery, cfg.MaskIPs = []string{"198.51.100.0/24"}, true, false
+	a.pipe.Set(cfg)
 	at(t, st, "0 10:00 203.0.113.5 GET www.example.com/.env 404", "0 10:01 203.0.113.5 GET www.example.com/.env.bak 404", "0 10:02 203.0.113.5 GET www.example.com/.git/config 200",
 		"0 10:03 203.0.113.5 GET www.example.com/ 200", "0 12:00 203.0.113.5 GET www.example.com/ 200", "0 10:00 198.51.100.7 GET www.example.com/.env 404")
 	h := a.routes()
@@ -617,22 +619,32 @@ func TestPageKnowsTheProbes(t *testing.T) {
 	if !reflect.DeepEqual(named, probeKinds) {
 		t.Errorf("the page names %v, the server has %v", named, probeKinds)
 	}
-	for file, want := range map[string]string{
-		"probes.js":  fmt.Sprintf("const BAN_MAX = [%d, %d, %d];", banN.max, banMin.max, banH.max),
-		"index.html": fmt.Sprintf("reckons with %d hours at most", probeMemory/hourMs),
-		"core.js":    "const BANNED = '" + bannedClass + "';",
+	for _, c := range [][2]string{
+		{"settings.js", fmt.Sprintf("const BAN_MAX = [%d, %d, %d];", banN.max, banMin.max, banH.max)},
+		{"settings.js", fmt.Sprintf("const KEEP_MAX = %d;", keepDays.max)},
+		{"settings.js", fmt.Sprintf("const PREVIEW_HOURS = %d;", probeMemory/hourMs)},
+		{"index.html", fmt.Sprintf("reckons with %d hours at most", probeMemory/hourMs)},
+		{"core.js", "const BANNED = '" + bannedClass + "';"},
 	} {
-		if !strings.Contains(read(file), want) {
-			t.Errorf("%s does not say %s", file, want)
+		if !strings.Contains(read(c[0]), c[1]) {
+			t.Errorf("%s does not say %s", c[0], c[1])
+		}
+	}
+	// a field for each setting, of its kind
+	for i := range reflect.TypeFor[pageSettings[[]string]]().NumField() {
+		f := reflect.TypeFor[pageSettings[[]string]]().Field(i)
+		attr := "data-set"
+		if f.Type == reflect.TypeFor[*[]string]() {
+			attr = "data-list"
+		}
+		if n := strings.Count(read("index.html"), attr+`="`+f.Tag.Get("json")+`"`); n != 1 {
+			t.Errorf("index.html has %d fields for %s", n, f.Tag.Get("json"))
 		}
 	}
 	for _, why := range []string{offConfig, offError, offWrong, offZoraxy} {
-		if !regexp.MustCompile(`(?s)const BAN_OFF = \{[^}]*\b` + why + `: '`).MatchString(js) {
+		if !regexp.MustCompile(`(?s)const BAN_OFF = \{[^}]*\b` + why + `: '`).MatchString(read("banned.js")) {
 			t.Errorf("the page has no words for a ban that is off because of %q", why)
 		}
-	}
-	if !strings.Contains(read("index.html"), `<script src="probes.js"></script>`) {
-		t.Error("index.html does not load probes.js")
 	}
 }
 

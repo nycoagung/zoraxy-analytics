@@ -1,6 +1,6 @@
 'use strict';
 // The breakdown cards and the request list. Part of the dashboard: the files are loaded in the order
-// core.js, period.js, chart.js, map.js, lists.js, probes.js, app.js (see index.html) and share their top-level names.
+// core.js, period.js, chart.js, map.js, lists.js, probes.js, banned.js, settings.js, app.js (see index.html) and share their top-level names.
 // ---------- breakdown cards ----------
 // A card is built once and then updated in place, so a row or button keeps
 // keyboard focus and a click is never lost to a refresh.
@@ -48,9 +48,8 @@ function updateRows(rows, dim, list, total) {
   });
 }
 function renderCards(d) {
-  const wrap = $('cards');
-  for (const [dim, title] of CARDS) {
-    const card = ensureCard(wrap, dim, title);
+  for (const [i, [dim, title]] of CARDS.entries()) {
+    const card = ensureCard($(i < MAIN_CARDS ? 'cards' : 'cards2'), dim, title);
     const data = d.dims[dim] || { distinct: 0, top: [] };
     if (data.distinct <= CARD_ROWS) delete state.expanded[dim]; // nothing more to show
     const open = !!state.expanded[dim];
@@ -194,8 +193,17 @@ async function loadFeed() {
     }
   } finally {
     feedBusy = false;
+    renderMore();
     if (gen !== state.gen) loadFeed(); // the view changed while this request was running
   }
+}
+// The first requests of the list are on show (see .short in style.css); all of them make a page of many screens.
+const FEED_SHORT = 50;
+function renderMore() {
+  const short = $('feed').classList.contains('short'), n = $('feed').tBodies[0].querySelectorAll('tr.ev').length;
+  $('feedMore').hidden = n <= FEED_SHORT;
+  $('feedMore').setAttribute('aria-expanded', String(!short));
+  setText($('feedMore'), short ? 'Show all ' + nf.format(n) : 'Show the first ' + FEED_SHORT);
 }
 let feedBusy = false;
 let feedShown = '';     // the list of a past period as it was received
@@ -205,4 +213,5 @@ function initFeed() {
     const tr = ev.target.closest('tr.ev');
     if (tr) toggleDetail(tr);
   });
+  $('feedMore').addEventListener('click', () => { $('feed').classList.toggle('short'); renderMore(); });
 }

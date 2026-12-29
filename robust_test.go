@@ -659,6 +659,7 @@ func TestConfigFile(t *testing.T) {
 func TestBrokenConfigRecordsNothing(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.Err = "broken"
+	a.pipe.Set(a.cfg)
 	r := httptest.NewRequest("POST", sniffPath+"/", bytes.NewReader(sniffJSON("198.51.100.1:5", "198.51.100.1", "a.example", "/", nil)))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Zoraxy-RequestID", "1")

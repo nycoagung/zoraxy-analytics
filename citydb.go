@@ -289,24 +289,35 @@ func (c *CityDB) set(busy bool, err error) {
 	c.mu.Unlock()
 }
 
-// Run checks for a newer database weekly until ctx ends. After a failure it
-// tries again in an hour, then twice a day.
-func (c *CityDB) Run(ctx context.Context) {
-	wait := 5 * time.Second
+// Run checks for a newer database weekly until ctx ends, as long as on says
+// that it may. After a failure it tries again in an hour, then twice a day.
+func (c *CityDB) Run(ctx context.Context, on func() bool) { c.run(ctx, 5*time.Second, on) }
+
+func (c *CityDB) run(ctx context.Context, look time.Duration, on func() bool) {
+	wait := look
 	c.mu.RLock()
 	if next := time.Until(time.Unix(c.st.Checked, 0).Add(cityCheckEvery)); c.loaded() && c.st.Version != "" && next > wait {
 		wait = min(next, cityCheckEvery) // a clock that was once ahead must not postpone this for ever
 	}
 	c.mu.RUnlock()
-	fails := 0
+	fails, due := 0, time.Now().Add(wait)
+	tick := time.NewTicker(look)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case now := <-tick.C:
+			if now.Before(due) || !on() {
+				continue
+			}
 		}
 		c.set(true, nil)
-		err := c.update(ctx)
+		err := c.updateWhile(ctx, look, on)
+		if err != nil && !on() { // no failure: it goes on when it is switched on again
+			c.set(false, nil)
+			continue
+		}
 		c.set(false, err)
 		switch {
 		case err == nil:
@@ -320,7 +331,26 @@ func (c *CityDB) Run(ctx context.Context) {
 				wait = 12 * time.Hour
 			}
 		}
+		due = time.Now().Add(wait)
 	}
+}
+
+// updateWhile is update, given up when on says no.
+func (c *CityDB) updateWhile(ctx context.Context, look time.Duration, on func() bool) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		for tick := time.Tick(look); ctx.Err() == nil; {
+			select {
+			case <-ctx.Done():
+			case <-tick:
+				if !on() {
+					stop()
+				}
+			}
+		}
+	}()
+	return c.update(ctx)
 }
 
 var cityHTTP = &http.Client{

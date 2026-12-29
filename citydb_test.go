@@ -8,6 +8,7 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -311,4 +313,72 @@ func TestCityUpdate(t *testing.T) {
 	if c2 := NewCityDB(dir); !c2.Loaded() || c2.Status()["version"] != "1.0.2" {
 		t.Fatalf("after restart: %+v", c2.Status())
 	}
+}
+
+// Whether to download is asked anew each time, since the page can change it.
+func TestNoDownloadWhileItIsSwitchedOff(t *testing.T) {
+	was := cityHTTP
+	defer func() { cityHTTP = was }()
+	asked := make(chan string, 9)
+	cityHTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		asked <- r.URL.String()
+		return nil, errors.New("not in a test")
+	})}
+	var on atomic.Bool
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	go NewCityDB(t.TempDir()).run(ctx, time.Millisecond, on.Load)
+	select {
+	case u := <-asked:
+		t.Fatalf("asked for %s", u)
+	case <-time.After(50 * time.Millisecond):
+	}
+	on.Store(true)
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not asked after it was switched on")
+	}
+	if time.Sleep(50 * time.Millisecond); len(asked) > 1 { // the month before was tried as well
+		t.Errorf("asked %d times more, without waiting", len(asked))
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDownloadEndsWhenItIsSwitchedOff(t *testing.T) {
+	was := cityHTTP
+	defer func() { cityHTTP = was }()
+	began, ended := make(chan bool, 9), make(chan bool, 9)
+	cityHTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		began <- true
+		<-r.Context().Done() // a slow server
+		ended <- true
+		return nil, r.Context().Err()
+	})}
+	var on atomic.Bool
+	on.Store(true)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	c := NewCityDB(t.TempDir())
+	go c.run(ctx, time.Millisecond, on.Load)
+	wait := func(what string, ch chan bool) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal(what)
+		}
+	}
+	wait("no download", began)
+	on.Store(false)
+	wait("the download goes on", ended)
+	time.Sleep(20 * time.Millisecond)
+	if s := c.Status(); s["downloading"] != false || s["error"] != "" {
+		t.Errorf("%+v", s)
+	}
+	on.Store(true)
+	wait("no download after it was switched on again", began)
 }
