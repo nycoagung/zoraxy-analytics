@@ -471,7 +471,7 @@ func (v *probeView) ban(d *probeDay, it probeItem, t int64, u *visitor, shown bo
 		return
 	}
 	// Zoraxy does not ask about what it refuses itself.
-	if r == nil || u.safe || blocked || !u.recent.add(probeMark{t: t, what: probeWhat(d.hosts[it.Host], d.paths[it.Path], r)}, v.q.banRule) {
+	if r == nil || u.safe || blocked || !u.recent.add(probeMark{t: t, what: probeWhat(d.hosts[it.Host], d.paths[it.Path], r, t)}, v.q.banRule) {
 		return
 	}
 	u.until, u.recent = t+v.q.ban, nil
@@ -482,7 +482,7 @@ func (v *probeView) ban(d *probeDay, it probeItem, t int64, u *visitor, shown bo
 		u.wasIn = true
 		v.res.Ban.Addresses++
 	}
-	if r.when == always { // it is refused itself, unless the answer was what made it a probe
+	if r.when != notFound { // it is refused itself, unless the answer was what made it a probe
 		v.res.Ban.Stopped++
 	}
 }

@@ -93,6 +93,8 @@ type sniffed struct {
 	referer, lang, cfIP, cfCC, cfRay, xff string
 	xfProto, cfVisitor                    string
 	byPage                                bool   // a web page made the browser ask, not the person at it
+	fetch                                 string // with byPage: what the browser says about it, for Event.Excuse
+	inWP                                  bool   // signed in to WordPress, or on a page that is; who, is not kept
 	byWorker                              bool   // sent by a Cloudflare Worker
 	signsIn                               bool   // with a password or key in a header; which one is not kept
 	realIP                                string // of the headers that proxies write; only a doubt about the visitor, see forOthers
@@ -191,12 +193,37 @@ func decodeSniff(body []byte) (*sniffed, error) {
 	s.xfProto = hdr(p.Header, "X-Forwarded-Proto", 16)
 	s.cfVisitor = hdr(p.Header, "Cf-Visitor", 64)
 	site, dest := hdr(p.Header, "Sec-Fetch-Site", 16), hdr(p.Header, "Sec-Fetch-Dest", 16) // "none": the address was typed, or is a bookmark
-	s.byPage = site != "" && site != "none" || dest != "" && dest != "document"
+	if s.byPage = site != "" && site != "none" || dest != "" && dest != "document"; s.byPage {
+		s.fetch = word(site) + "/" + word(dest) + "/" + word(hdr(p.Header, "Sec-Fetch-Mode", 16))
+	}
+	s.inWP = hdr(p.Header, "X-Wp-Nonce", 16) != "" ||
+		slices.ContainsFunc(p.Header["Cookie"], func(v string) bool { return strings.Contains(v, "wordpress_logged_in_") })
 	s.byWorker = hdr(p.Header, "Cf-Worker", 16) != ""
 	s.signsIn = hdr(p.Header, "Authorization", 16) != ""
 	s.realIP = hdr(p.Header, "X-Real-Ip", 64)
 	s.forwarded = hdr(p.Header, "Forwarded", 16) != ""
 	return s, nil
+}
+
+// word returns a header value that is stored as it is only when it looks like
+// one a browser sends: "same-origin".
+func word(v string) string {
+	switch {
+	case v == "":
+		return "-"
+	case strings.Trim(v, "abcdefghijklmnopqrstuvwxyz-") != "" || len(v) > 15: // hdr cuts at 16
+		return "?"
+	}
+	return v
+}
+
+// refHost returns the host of a referrer, or "".
+func refHost(referer string) string {
+	u, err := url.Parse(referer)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 // Pipeline joins sniffed requests with access log lines and stores the result.
@@ -631,6 +658,9 @@ func (p *Pipeline) finish(e *Event, s *sniffed) {
 	}
 	if s != nil {
 		p.answered(e, s)
+		if r, _ := findProbe(s.path, s.query, s.ua); r != nil {
+			e.Excuse = s.excuse(r, e.IP, e.Via)
+		}
 	}
 	if !strings.HasPrefix(e.Via, "proxy (") {
 		// e.CC holds Cloudflare's opinion here, when the request came through

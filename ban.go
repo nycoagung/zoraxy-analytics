@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,9 +67,13 @@ type banRule struct {
 }
 
 // countsForBan says whether a pattern may ban. Those that a site's own pages
-// ask for too are only shown: a WordPress editor in a browser that sends no
-// referrer looks the same as an attack.
-func countsForBan(r *probeRule) bool { return r.when != foreign }
+// ask for too are only shown: a front end that lists the authors looks the same
+// as a scanner. Not so WordPress's batch calls: they are for writing, and who
+// may write is signed in, which shows. See excuse.
+func countsForBan(r *probeRule) bool { return r.when != foreign || r.id == batchCalls }
+
+// batchCalls is the pattern of WordPress's batch calls.
+const batchCalls = "wp-batch"
 
 // neverBanned are addresses that no visitor from outside has. One of them is
 // a device at home, or the gateway of a container network, behind which
@@ -97,8 +102,12 @@ type probeMark struct {
 // their kind. Of pages that are missing, a search engine that knows some old
 // WordPress sites asks for several, and an owner tries several names to find
 // their own phpMyAdmin. A program that puts addresses together carelessly asks
-// for "/../a.png" and "/../b.png".
-func probeWhat(host, path string, r *probeRule) uint64 {
+// for "/../a.png" and "/../b.png". Of batch calls each is another try, though
+// the address stays the same: what they carry is not known here.
+func probeWhat(host, path string, r *probeRule, t int64) uint64 {
+	if r.id == batchCalls {
+		host, path = "", r.group+" "+strconv.FormatInt(t, 10)
+	}
 	if r.when == notFound || r.id == "climb" {
 		host, path = "", r.group
 	}
@@ -400,7 +409,7 @@ func (b *Bans) refuse(a netip.Addr, t int64, host, path string, r *probeRule) bo
 	row.Refused++
 	row.Last = t
 	if r != nil {
-		if r.when == always { // a login page may well be there
+		if r.when != notFound { // a login page may well be there
 			row.Probes++
 		}
 		return true
@@ -430,14 +439,14 @@ func (b *Bans) probe(a netip.Addr, t int64, host, path string, r *probeRule) boo
 		b.watched[a] = c
 	}
 	cause := &banCause{Host: strings.Clone(cut(host, maxKey)), Path: strings.Clone(cut(path, maxKey)), Name: r.name, Kind: r.kind} // not the whole request
-	if !c.add(probeMark{t, probeWhat(host, path, r), cause}, b.rule) {
+	if !c.add(probeMark{t, probeWhat(host, path, r, t), cause}, b.rule) {
 		return false
 	}
 	row := &banRow{IP: a.String(), CC: b.geo.Country(a.String()), From: t, Until: t + b.rule.ban, Probes: len(*c)}
 	for _, m := range firstOf(*c, maxCauses) {
 		row.Why = append(row.Why, *m.cause)
 	}
-	if r.when == always { // the hook asks before the request goes on
+	if r.when != notFound { // the hook asks before the request goes on
 		row.Refused, row.Last = 1, t
 	}
 	delete(b.watched, a)
@@ -612,35 +621,35 @@ func (p *Pipeline) Refuses(s *sniffed) bool {
 		return false
 	}
 	r, _ := findProbe(s.path, s.query, s.ua)
-	if r != nil && (!countsForBan(r) || s.doubtful(ip, via)) {
+	t := s.at.UnixMilli()
+	if r != nil && (!countsForBan(r) || s.excuse(r, ip, via) != "") {
 		if s.signsIn { // and was asked to, when it sent the same without its password
-			p.bans.takeBack(a, probeWhat(s.host, s.path, r))
+			p.bans.takeBack(a, probeWhat(s.host, s.path, r, t))
 		}
 		r = nil // an ordinary request, as far as the ban goes
 	}
-	t := s.at.UnixMilli()
 	if p.bans.refuse(a, t, s.host, s.path, r) {
 		return true
 	}
 	// A page that is ordinary elsewhere counts once the answer is known, see answered.
-	return r != nil && r.when == always && p.bans.probe(a, t, s.host, s.path, r)
+	return r != nil && r.when != notFound && p.bans.probe(a, t, s.host, s.path, r)
 }
 
 // answered counts a request whose answer was "not found". The address of a
 // line without a request is Zoraxy's opinion and is not enough for a ban.
 func (p *Pipeline) answered(e *Event, s *sniffed) {
-	if !gone(uint16(e.Status)) || !p.bans.holds(s.host) || strings.HasPrefix(e.Via, "proxy (") || s.doubtful(e.IP, e.Via) {
+	if !gone(uint16(e.Status)) || !p.bans.holds(s.host) || strings.HasPrefix(e.Via, "proxy (") {
 		return
 	}
-	if r, _ := findProbe(s.path, s.query, s.ua); r != nil && r.when == notFound {
+	if r, _ := findProbe(s.path, s.query, s.ua); r != nil && r.when == notFound && s.excuse(r, e.IP, e.Via) == "" {
 		if a, err := netip.ParseAddr(e.IP); err == nil {
 			p.bans.probe(a, s.at.UnixMilli(), s.host, s.path, r)
 		}
 	}
 }
 
-// doubtful reports whether ip, the visitor as far as is known, may not have
-// sent a request itself, or not meant to. Such a request does not count:
+// excuse says why a probe does not count, or "" when it does. ip is the visitor
+// as far as is known, who may not have sent it, or not meant to:
 //   - A page had the browser send it: a link, a picture in a forum or in web
 //     mail. Anybody who can write there could get the readers banned.
 //   - The address passes on what others send, and nobody told the plugin:
@@ -649,16 +658,38 @@ func (p *Pipeline) answered(e *Event, s *sniffed) {
 //     and it comes from Cloudflare, whose word is taken for that.
 //   - It signs in, stores or lists files, as programs for a network drive or
 //     a backup do. They may well do so with a folder that has a .git in it.
+//   - It is a batch call by somebody who writes in WordPress, or none that
+//     writes anything.
+//
+// The answer is stored with the request, so nothing of what is private in the
+// headers may be in it.
 //
 // An attacker can make a request look like this, and is then not banned for
 // it: a scanner missed does less harm than everybody behind a proxy locked
 // out. It changes nothing for one who is banned.
-func (s *sniffed) doubtful(ip, via string) bool {
-	switch s.method {
-	case http.MethodGet, http.MethodHead, http.MethodPost:
-		return s.byPage || s.byWorker || s.signsIn || s.forOthers(ip, via)
+func (s *sniffed) excuse(r *probeRule, ip, via string) string {
+	batch := r.id == batchCalls
+	switch {
+	case storesFiles(s.method), batch && s.method != http.MethodPost:
+		return "method"
+	case s.byPage:
+		return "page " + s.fetch
+	case s.byWorker:
+		return "worker"
+	case s.signsIn:
+		return "password"
+	case s.forOthers(ip, via):
+		return "proxy"
+	case batch && (s.inWP || refHost(s.referer) == s.host):
+		return "wordpress"
 	}
-	return true
+	return ""
+}
+
+// storesFiles reports whether a request does more than ask for a page: PUT,
+// PROPFIND and the like.
+func storesFiles(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead && method != http.MethodPost
 }
 
 // forOthers reports whether the headers say that ip passes on what somebody

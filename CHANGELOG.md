@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.0
+
+- **Repeated attacks on WordPress's batch calls now lead to a ban**
+  (CVE-2026-63030, "wp2shell"). Until now they were only shown. A `POST` to
+  `/wp-json/batch/v1` counts when nobody is signed in and it does not come from
+  the site's own pages; each try counts, also when it is the same again. Writing
+  in WordPress is not affected. Keep WordPress up to date all the same: the ban
+  stops only the later tries.
+- **For a probe that did not count, the reason is stored**, for example that a web
+  page made the browser send it. This tells why the ban let a scanner through.
+- The preview of other numbers for the ban uses that reason, so for requests
+  stored from this version on it shows what the ban would really do.
+
 ## 2.2.0
 
 - **The page has four tabs: Traffic, Suspicious, Banned and Settings.**
