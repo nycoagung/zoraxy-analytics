@@ -345,6 +345,87 @@ func TestOrdinaryUseIsNotBanned(t *testing.T) {
 	}
 }
 
+// An attack on WordPress's batch calls (CVE-2026-63030) sends the same call
+// again and again. Each one is a try, so each one counts.
+func TestWordPressAttackIsRefused(t *testing.T) {
+	const ip = "203.0.113.5"
+	for _, url := range []string{"www.example.com/?rest_route=/batch/v1", "www.example.com/wp-json/batch/v1", "www.example.com/blog/?rest_route=/batch/v1"} {
+		p, now := banPipe(t, func(c *Config) { c.BanProbes = 5 }), time.Now()
+		for i := 1; i <= 7; i++ {
+			at := now.Add(time.Duration(i) * 2 * time.Second)
+			if got := answer(t, p, at, ip, url, 207, "Method", "POST"); got != (i >= 5) {
+				t.Errorf("%s: call %d refused: %v", url, i, got)
+			}
+			answer(t, p, at.Add(time.Second), ip, "www.example.com/?rest_route=/wp/v2/posts&per_page=1", 200)
+		}
+	}
+}
+
+// Trap: whoever writes in WordPress sends batch calls too, many of them. A
+// login shows in several ways, and one is enough.
+func TestWritingInWordPressIsNotBanned(t *testing.T) {
+	for name, hdr := range map[string][]string{
+		"signed in":                          {"Cookie", "a=b; wordpress_logged_in_0123=anna%7C1; c=d"},
+		"a page of the dashboard":            {"X-Wp-Nonce", "0123456789"},
+		"an app with its password":           {"Authorization", "Basic eDp4"},
+		"the site's own page":                {"Referer", "https://www.example.com/wp-admin/post.php"},
+		"a page, as the browser says":        {"Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "empty"},
+		"another site's page, unknown to it": {"Sec-Fetch-Site", "cross-site", "Sec-Fetch-Dest", "empty"},
+	} {
+		p, now := banPipe(t), time.Now()
+		for i := 0; i < 60; i++ {
+			at := now.Add(time.Duration(i) * time.Second)
+			if answer(t, p, at, "203.0.113.5", "www.example.com/wp-json/batch/v1", 207, append([]string{"Method", "POST"}, hdr...)...) {
+				t.Errorf("%s: refused after %d", name, i)
+				break
+			}
+		}
+	}
+	// nor is a program that reads through all addresses the site lists
+	p, now := banPipe(t), time.Now()
+	for i := 0; i < 60; i++ {
+		if answer(t, p, now.Add(time.Duration(i)*time.Second), "203.0.113.5", "www.example.com/wp-json/batch/v1", 404) {
+			t.Fatalf("reading: refused after %d", i)
+		}
+	}
+}
+
+// Why a probe did not count is stored with it, so that a scanner the ban
+// missed can be explained afterwards.
+func TestExcuseIsStored(t *testing.T) {
+	long := strings.Repeat("a", 40)
+	for _, c := range []struct {
+		uri  string
+		hdr  []string
+		want string
+	}{
+		{"/.env", nil, ""},
+		{"/.env", []string{"Sec-Fetch-Site", "none", "Sec-Fetch-Dest", "document", "Sec-Fetch-Mode", "navigate"}, ""},
+		{"/.env", []string{"Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "empty", "Sec-Fetch-Mode", "cors"}, "page same-origin/empty/cors"},
+		{"/.env", []string{"Sec-Fetch-Site", "cross-site", "Sec-Fetch-Dest", "image", "Sec-Fetch-Mode", "no-cors"}, "page cross-site/image/no-cors"},
+		{"/.env", []string{"Sec-Fetch-Dest", "image"}, "page -/image/-"},
+		{"/.env", []string{"Sec-Fetch-Site", "<b>x", "Sec-Fetch-Dest", long}, "page ?/?/-"},
+		{"/.env", []string{"Authorization", "Basic eDp4"}, "password"},
+		{"/.env", []string{"Cf-Worker", "example.net"}, "worker"},
+		{"/.env", []string{"X-Forwarded-For", "203.0.113.81"}, "proxy"},
+		{"/.env", []string{"Method", "PUT"}, "method"},
+		{"/wp-json/batch/v1", []string{"Method", "POST"}, ""},
+		{"/wp-json/batch/v1", []string{"Method", "POST", "Cookie", "wordpress_logged_in_0123=anna"}, "wordpress"},
+		{"/wp-json/batch/v1", nil, "method"},
+		{"/about", []string{"Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "document"}, ""}, // no probe
+	} {
+		p := banPipe(t)
+		answer(t, p, time.Now(), "203.0.113.5", "www.example.com"+c.uri, 404, c.hdr...)
+		ev := all(p.store)
+		if len(ev) != 1 || ev[0].Excuse != c.want {
+			t.Errorf("%s with %q: stored %q, want %q", c.uri, c.hdr, ev[0].Excuse, c.want)
+		}
+		if b, _ := json.Marshal(ev); strings.Contains(string(b), "anna") || strings.Contains(string(b), "eDp4") {
+			t.Errorf("%s: a login was stored: %s", c.uri, b)
+		}
+	}
+}
+
 // Some programs send each request without their password first, and with it
 // once they are asked for it.
 func TestProgramThatIsAskedForItsPassword(t *testing.T) {
@@ -963,8 +1044,16 @@ func TestPreviewIsWhatTheBanDoes(t *testing.T) {
 		}
 		path := paths[rnd.Intn(2+n%17)] // some only read pages
 		var hdr []string
-		if n == 55 {
-			hdr = []string{"Method", "PUT"}
+		counts := n != 6
+		switch n {
+		case 55:
+			hdr, counts = []string{"Method", "PUT"}, false
+		case 54:
+			hdr, counts = []string{"Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "empty"}, false
+		case 53:
+			path, hdr = "/wp-json/batch/v1", []string{"Method", "POST"}
+		case 52:
+			path, hdr, counts = "/wp-json/batch/v1", []string{"Method", "POST", "X-Wp-Nonce", "0123456789"}, false
 		}
 		if n == 56 { // a site without the tag: only the log tells
 			for _, p := range []*Pipeline{on, off} {
@@ -978,7 +1067,7 @@ func TestPreviewIsWhatTheBanDoes(t *testing.T) {
 		}
 		answer(t, off, at, ip, "www.example.com"+path, status, hdr...)
 		refused := answer(t, on, at, ip, "www.example.com"+path, status, hdr...)
-		if r, _ := probeOf(req(fmt.Sprintf("GET %s %d", path, status))); r != nil && countsForBan(r) && hdr == nil && n != 6 {
+		if r, _ := probeOf(req(fmt.Sprintf("GET %s %d", path, status))); r != nil && countsForBan(r) && counts {
 			if probes++; refused {
 				stopped++
 			}

@@ -48,7 +48,7 @@ const (
 	probePHP                  // the path is one that a web server hands to PHP
 	probeBanned               // refused by this plugin, so nobody knows what the site would have answered
 	probeUnasked              // let through, and only the log tells: Zoraxy does not ask the plugin about this site
-	probeDoubt                // for the ban an ordinary request, see sniffed.doubtful; only the method is known here
+	probeDoubt                // for the ban an ordinary request, see sniffed.excuse; of requests before 2.3.0 only the method is known
 	probeFlagsEnd
 )
 
@@ -200,7 +200,7 @@ func (d *probeDay) add(e *Event) {
 		flag uint16
 	}{{inPath, probeInPath}, {e.Method == http.MethodGet || e.Method == http.MethodHead, probePlain}, {e.Blocked() && !e.Banned(), probeBlocked}, {e.Banned(), probeBanned},
 		{unlogged, probeUnlogged}, {hidden, probeHidden}, {r != nil && toPHP(e.Path), probePHP},
-		{e.Src != "both" && e.Src != "sniff" && !e.Blocked(), probeUnasked}, {(&sniffed{method: e.Method}).doubtful(e.IP, ""), probeDoubt}} {
+		{e.Src != "both" && e.Src != "sniff" && !e.Blocked(), probeUnasked}, {e.Excuse != "" || storesFiles(e.Method), probeDoubt}} {
 		if f.on {
 			it.Flags |= f.flag
 		}

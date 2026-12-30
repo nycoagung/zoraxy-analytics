@@ -266,7 +266,12 @@ Who is never banned:
 What never counts:
 
 - Errors, however many.
-- WordPress's batch calls and list of users, which its own pages ask for.
+- WordPress's list of users, which its own pages ask for.
+- WordPress's batch calls (`/wp-json/batch/v1`) of somebody who is signed in, or
+  that come from the site's own pages. Any other `POST` there is an attempt to
+  write without a login. Each one counts, also when it is the same again: that is
+  how the attack on CVE-2026-63030 looks. The ban only stops the later tries; what
+  protects a site is an up-to-date WordPress.
 - A request that a web page made the browser send: a link, or a picture in a
   forum post that points to `/.env`. Otherwise whoever can write there could
   get your readers banned. Browsers have marked such requests since 2021
@@ -307,8 +312,8 @@ probes. This preview
 
 - reckons with bans of a day at most, because ordinary requests are kept for no
   longer after a probe;
-- knows less than the ban. What the request headers say is mostly not stored: that
-  a web page made the browser send it, that it signs in, or that an unknown proxy
+- knows less than the ban about requests stored before version 2.3.0: not that a
+  web page made the browser send one, that it signs in, or that an unknown proxy
   or a Cloudflare Worker passed it on. It counts such probes, so it may show more
   bans than there would be;
 - cannot tell apart several people who share one address, and counts the harmless
@@ -414,7 +419,11 @@ too large to build in (about 130 MB on disk). The plugin fetches it itself:
   cannot read the dashboard from a browser running there. A call for data
   that the browser marks as made by another site's page is refused too.
 - Cookies, Authorization and all other headers are dropped in memory and never
-  written. Referrer query strings are dropped.
+  written. Referrer query strings are dropped. For a probe that does not count for
+  a ban, one word says why (`ex` in the events files): `page`, `password`,
+  `worker`, `proxy`, `wordpress` or `method`. After `page` stands what the browser
+  said about it (`Sec-Fetch-Site`, `-Dest` and `-Mode`), such as
+  `cross-site/image/no-cors`.
 - Forwarding headers (CF-Connecting-IP, X-Forwarded-For, CF-IPCountry) are used
   only when the connection came from a trusted proxy address, see
   [Client address](#client-address).

@@ -38,6 +38,8 @@ type Event struct {
 	// Kept for the Suspicious view, only when the rest of the line no longer shows it.
 	Probe string `json:"pb,omitempty"`  // pattern (probeRule.id) that the query fitted before it was left out or masked
 	Own   bool   `json:"own,omitempty"` // the address was in own_ips before it was masked
+	// Why a probe did not count for a ban, see sniffed.excuse; "" for one that did, and for all requests before 2.3.0.
+	Excuse string `json:"ex,omitempty"`
 }
 
 // blockedClasses are requests Zoraxy rejected by its own rules.
