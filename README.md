@@ -512,6 +512,16 @@ Map outlines: Natural Earth (public domain), built into `ui/world.json` by
 Country data: IP Geolocation by [DB-IP](https://db-ip.com) (CC BY 4.0), embedded.
 Newer `geoipv4.csv` / `geoipv6.csv` files placed in `geo/` in the plugin folder are used instead.
 
+## More from the author
+
+- [Top Devices for OPNsense](https://windows-hq.com/opnsense-topdevices/): a
+  dashboard widget that shows which devices use your bandwidth.
+- [Parental Control for OPNsense](https://windows-hq.com/opnsense-parentalcontrol/):
+  switch a device's internet off, on a schedule or on demand.
+- [FoyerLauncher](https://windows-hq.com/foyerlauncher/): an ad-free home screen
+  for smart TVs.
+- [Windows-HQ](https://windows-hq.com/): hardware reviews, tech news and guides.
+
 ## Licence
 
 The code is under the MIT licence, see [LICENSE](LICENSE). The embedded DB-IP
